@@ -388,7 +388,9 @@ the "Generalization" advice section of an environment description is dropped),
 the scoring rule (`terminated=True` within the
 episode's step limit), the sandbox, the import allowlist, and the interface. It
 gives no advice on solution quality, testing, efficiency, object counts, subagents,
-reasoning length, budget, or stopping. The legacy prompts are unchanged.
+reasoning length, budget, or stopping. The legacy prompts are unchanged. Flat-vector,
+object-centric and dict observations (`JSONDictSpace`, e.g. Virtual Tools) each get
+their own facts.
 
 ```bash
 python experiments/run_experiment.py approach=agentic \

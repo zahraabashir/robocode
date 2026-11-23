@@ -53,6 +53,23 @@ stays the same.
 | v1 | `environment=virtual_tools` | none: the KinDER prompt with the Virtual Tools description |
 | v2 | `environment=virtual_tools_generalize` | adds, after the levels description: "Note that the levels available during development are just examples. You should write a policy that generalizes to held-out levels." |
 | v3 | `environment=virtual_tools_generalize approach.search_advice_prompt=false` | as v2, but the 60-second sentence no longer ends with "so it must select actions efficiently rather than rely on exhaustive search or slow planners" (the time limit is still stated) |
+| neutral | `environment=virtual_tools approach.prompt_style=neutral eval_timeout=600` | the fact-only prompt ([blackbox.md](blackbox.md#neutral-prompt-prompt_styleneutral)): no time limit, budget, strategy advice or Codex continuations; its goal already says the policy must work on unseen instances, so the v2 note is not added. The game description is unchanged. Not one change from v3, so compare it with v3 as a package |
+
+A neutral sweep over the five seeds of v1–v3 (runs one after another; each lands in
+`multirun/vtg-neutral/replicate_<seed>`):
+
+```bash
+python experiments/run_experiment.py -m \
+  approach=agentic approach/backend=codex_gpt6 \
+  environment=virtual_tools primitive_level=none \
+  approach.container_backend=docker \
+  approach.blackbox=true approach.blackbox_strict=true \
+  approach.prompt_style=neutral approach.max_budget_usd=20.0 \
+  replicate_seed=42,24,1,2,3 eval_seed=0 \
+  num_eval_tasks=28 eval_timeout=600 \
+  hydra.sweep.dir=multirun/vtg-neutral \
+  'hydra.sweep.subdir=replicate_${replicate_seed}'
+```
 
 ## The game as an environment
 
@@ -129,6 +146,15 @@ To develop and evaluate on the same levels instead, set `dev_levels` to all leve
   `gen_env_failed_requests` the ones that raised, such as a reset of a held-out
   level. The same totals, per command, are in `env_server_usage.json`, and
   `env_server.log` has one line per connection.
+- `eval_set_aside_native_binaries`: compiled files in the sandbox that the scoring
+  host cannot load, such as a C++ simulator's `.so` built in the Linux container
+  and scored on macOS. They are moved to `sandbox/.foreign_native/` before the
+  policy loads, so a policy that compiles its helper when it is missing rebuilds it
+  for the host. The rebuild time counts toward that episode's policy time. Before
+  this, such a policy silently fell back to its slower path: v3-r1 and v3-r2 were
+  scored 22/28 and 14/28, and score 28/28 each with their helpers rebuilt. A policy
+  that cannot rebuild still runs without its helper; this field shows which runs to
+  check.
 
 ## Fidelity: replaying the human data
 

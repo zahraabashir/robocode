@@ -425,6 +425,11 @@ def _main(cfg: DictConfig) -> float:
     gen_metrics = getattr(approach, "generation_metrics", None)
     if gen_metrics is not None:
         results.update(gen_metrics.to_dict())
+    # Native binaries the host could not load (e.g. a Linux .so on macOS), moved out
+    # of the sandbox before scoring so the policy could rebuild them.
+    set_aside = getattr(approach, "set_aside_native_binaries", None)
+    if set_aside is not None:
+        results["eval_set_aside_native_binaries"] = set_aside
     # How much the agent used the black-box env server while writing its program
     # (gen_env_steps etc.); absent when this run started no server.
     env_usage = read_env_server_usage(output_dir)

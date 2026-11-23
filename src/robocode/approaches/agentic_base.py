@@ -41,6 +41,7 @@ from robocode.utils.env_server import (
 )
 from robocode.utils.episode import load_generated_approach
 from robocode.utils.json_dict_space import JSONDictSpace
+from robocode.utils.native_binaries import list_set_aside_native_binaries
 from robocode.utils.rate_limit import run_with_rate_limit_retry
 from robocode.utils.sandbox import SandboxConfig
 from robocode.utils.sandbox_types import (
@@ -190,6 +191,9 @@ class GeneratedProgramApproach(BaseApproach[_ObsType, _ActType]):
                     NEUTRAL_MIN_EVAL_TIMEOUT_S,
                 )
         self._generated: Any = None
+        # Native binaries moved out of the sandbox before scoring because the host
+        # cannot load them (see robocode.utils.native_binaries); None until loaded.
+        self.set_aside_native_binaries: list[str] | None = None
         self.total_cost_usd: float | None = None
         self.generation_metrics: GenerationMetrics | None = None
 
@@ -296,6 +300,7 @@ class GeneratedProgramApproach(BaseApproach[_ObsType, _ActType]):
             env_description=env_description,
             mcp_tools=self._mcp_tools,
             backend_name=backend_name,
+            dict_obs=self._dict_obs,
         )
         system_prompt = prompts.build_neutral_system_prompt(backend_name=backend_name)
         return prompt, system_prompt, {"env_client.py": ENV_CLIENT_SRC}
@@ -440,6 +445,7 @@ class GeneratedProgramApproach(BaseApproach[_ObsType, _ActType]):
             self._primitives,
             strict_imports=self._blackbox_strict,
         )
+        self.set_aside_native_binaries = list_set_aside_native_binaries(path.parent)
 
     def reset(self, state: _ObsType, info: dict[str, Any]) -> None:
         """Start a new episode."""

@@ -24,6 +24,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from robocode.approaches.base_approach import BaseApproach
+from robocode.utils.native_binaries import set_aside_foreign_native_binaries
 from robocode.utils.strict_blackbox import (
     check_strict_imports,
     module_locations,
@@ -116,6 +117,11 @@ def load_generated_approach(
     With ``strict_imports`` (strict blackbox), the program and its sibling modules
     are first checked against :func:`check_strict_imports`, so a program written
     without domain dependencies cannot pick them up from the host at scoring time.
+
+    Native binaries in the policy's directory that were built for another OS (a
+    Linux container's ``.so`` on a macOS host) are moved aside first, so a policy
+    that builds its helpers when missing rebuilds them for the host instead of
+    silently failing to load them (see :mod:`robocode.utils.native_binaries`).
     """
     global _LOADED_GENERATED_ROOT, _LOADED_GENERATED_PATH  # pylint: disable=global-statement
     _evict_loaded_generated_siblings()
@@ -123,6 +129,7 @@ def load_generated_approach(
         # sys.modules wins over sys.path.  Reject a local module that would be
         # silently replaced by an already-loaded host module during scoring.
         check_strict_imports(path, reject_cached_siblings=True)
+    set_aside_foreign_native_binaries(path.parent)
     _LOADED_GENERATED_ROOT = path.parent.resolve()
     sandbox_dir = str(_LOADED_GENERATED_ROOT)
     if sandbox_dir not in sys.path:

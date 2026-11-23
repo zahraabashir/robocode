@@ -32,6 +32,7 @@ from robocode.utils.env_server import (
     serialize_space,
 )
 from robocode.utils.env_server_runtime import _dispatch, _HandleRegistry, _StepLimit
+from robocode.utils.json_dict_space import JSONDictSpace
 from robocode.utils.sandbox import SandboxConfig
 
 _OBSTRUCTION2D = "kinder.envs.kinematic2d.obstruction2d:Obstruction2DEnv"
@@ -124,6 +125,26 @@ def test_neutral_task_prompt_object_centric_vs_vector() -> None:
     assert "ObjectCentricState" not in vec
     assert "fixed-length numpy arrays" in vec
     assert "MCP" not in oc  # no tools configured
+
+
+def test_neutral_task_prompt_dict_observations() -> None:
+    """Dict observations (Virtual Tools) get dict facts and object_count render tools."""
+    task = prompts.build_neutral_task_prompt(
+        python_executable="py",
+        object_centric=False,
+        dict_obs=True,
+        mcp_tools=("render_state", "render_policy"),
+    )
+    assert "Observations are dicts, not numpy arrays." in task
+    assert "`env.observation_space.description`" in task
+    assert "`env.render_state(state=obs)`" in task
+    assert "fixed-length numpy arrays" not in task
+    assert "ObjectCentricState" not in task
+    assert "step limits" not in task  # the legacy pointer to the limits is dropped
+    assert "object_count=None" in task  # render tools pin a level by index
+    assert "state=None" not in task  # a dict cannot be passed as a flat list
+    _assert_no_steering(task)
+    assert "\n\n\n" not in task
 
 
 def test_neutral_task_prompt_inlines_description() -> None:
@@ -224,6 +245,17 @@ def test_neutral_approach_builds_neutral_prompts() -> None:
     assert prompt.startswith("You are writing an approach for an environment")
     _assert_no_steering(prompt + system)
     assert set(init_files) == {"env_client.py"}
+
+
+def test_neutral_approach_describes_dict_observations() -> None:
+    """A JSONDictSpace observation (Virtual Tools) reaches the neutral prompt."""
+    approach = AgenticApproach(
+        **_strict_args(observation_space=JSONDictSpace("a level, as a dict"))
+    )
+    prompt, _, _ = approach._build_agentic_prompts()  # pylint: disable=protected-access
+    assert "Observations are dicts, not numpy arrays." in prompt
+    assert "fixed-length numpy arrays" not in prompt
+    _assert_no_steering(prompt)
 
 
 def test_legacy_approach_is_unchanged_by_default() -> None:

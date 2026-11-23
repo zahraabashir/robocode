@@ -274,6 +274,20 @@ _BB_OBS_JSON_DICT = (
     "observation, call `env.render_state(state=obs)` in a test script; it returns the "
     "path of a PNG, relative to your working directory."
 )
+# The neutral versions: the same facts, without the pointer to step limits (the
+# neutral prompt names none) and without the "in a test script" suggestion.
+_SPACES_JSON_DICT = (
+    "`env.observation_space` is not a vector space: observations are plain Python "
+    "dicts of JSON values (strings, numbers, booleans, lists, dicts), laid out as the "
+    "environment description documents; `env.observation_space.description` "
+    "summarizes the layout, and the same summary is in `env_spaces.json`. "
+    "`env.action_space` exposes `shape`, `low`, `high`, `dtype`, and `sample()`."
+)
+_NEUTRAL_OBS_JSON_DICT = (
+    "Observations are dicts, not numpy arrays. The evaluation harness passes the same "
+    "dict to `GeneratedApproach` as `state`. `env.render_state(state=obs)` renders an "
+    "observation as a PNG and returns its path, relative to your working directory."
+)
 
 
 def blackbox_interaction_spec(
@@ -1295,18 +1309,20 @@ def build_neutral_system_prompt(*, backend_name: str) -> str:
 
 
 def _neutral_mcp_tool_lines(
-    mcp_tools: tuple[str, ...], backend_name: str, object_centric: bool
+    mcp_tools: tuple[str, ...], backend_name: str, vector_obs: bool
 ) -> str:
-    """The neutral MCP paragraph, or "" when no MCP tools are configured."""
+    """The neutral MCP paragraph, or "" when no MCP tools are configured.
+
+    Flat-vector observations get the signatures with a ``state`` argument; object-
+    centric and dict observations get the ones with ``object_count`` instead.
+    """
     if not mcp_tools:
         return ""
     namer = (
         mcp_tool_name_opencode if backend_name == "opencode" else mcp_tool_name_claude
     )
     templates = (
-        _NEUTRAL_MCP_TOOLS_OBJECT_CENTRIC
-        if object_centric
-        else _NEUTRAL_MCP_TOOLS_VECTOR
+        _NEUTRAL_MCP_TOOLS_VECTOR if vector_obs else _NEUTRAL_MCP_TOOLS_OBJECT_CENTRIC
     )
     lines = [_NEUTRAL_MCP_LEAD]
     for tool in mcp_tools:
@@ -1323,17 +1339,22 @@ def build_neutral_task_prompt(
     env_description: str | None = None,
     mcp_tools: tuple[str, ...] = (),
     backend_name: str = "claude",
+    dict_obs: bool = False,
 ) -> str:
     """The neutral strict-blackbox task prompt.
 
     Keeps the strict sandbox facts (no source, no simulator libraries, the import
     allowlist, the reset/step-only surface) and the interface; drops every instruction
-    about solution quality, testing, efficiency, or the object count.
+    about solution quality, testing, efficiency, or the object count. ``dict_obs`` (a
+    ``JSONDictSpace``, e.g. Virtual Tools) describes plain-dict observations and takes
+    precedence over ``object_centric``.
     """
-    spaces = _SPACES_OBJECT_CENTRIC if object_centric else _SPACES_VECTOR
-    observations = (
-        _NEUTRAL_OBS_OBJECT_CENTRIC if object_centric else _STRICT_BB_OBS_VECTOR
-    )
+    if dict_obs:
+        spaces, observations = _SPACES_JSON_DICT, _NEUTRAL_OBS_JSON_DICT
+    elif object_centric:
+        spaces, observations = _SPACES_OBJECT_CENTRIC, _NEUTRAL_OBS_OBJECT_CENTRIC
+    else:
+        spaces, observations = _SPACES_VECTOR, _STRICT_BB_OBS_VECTOR
     parts = [_NEUTRAL_OPENER]
     if env_description is not None:
         description = _drop_markdown_sections(
@@ -1353,7 +1374,9 @@ def build_neutral_task_prompt(
         _AGENTIC_CLASS_CODE,
         _NEUTRAL_LIFECYCLE,
     ]
-    mcp_lines = _neutral_mcp_tool_lines(mcp_tools, backend_name, object_centric)
+    mcp_lines = _neutral_mcp_tool_lines(
+        mcp_tools, backend_name, vector_obs=not (object_centric or dict_obs)
+    )
     if mcp_lines:
         parts.append(mcp_lines)
     parts.append(f"Run Python with `{python_executable}`.")
