@@ -270,6 +270,15 @@ runs before the program is loaded, so an approach that imports `pybullet_helpers
 run with a message naming the import instead of silently succeeding from the host
 environment.
 
+Scoring runs the policy with its `sandbox/` as the working directory, as during
+development: its construction and every `reset`, `get_action` and `update` call
+change into the sandbox and back ([episode.py](../src/robocode/utils/episode.py)).
+A helper the policy compiles, or any file it writes with a relative path, lands in
+the sandbox, not in the folder the experiment was started from. Native binaries
+built for another OS are first moved to `sandbox/.foreign_native/`, so the policy
+rebuilds them for the host
+([native_binaries.py](../src/robocode/utils/native_binaries.py)).
+
 ## MCP render tools in blackbox
 
 The visual-debug tools (`render_state`, `render_policy`, under the MCP server
@@ -415,6 +424,27 @@ The protocol differs from legacy runs beyond the prompt text:
   evaluation passes `reset` the same `info` as legacy runs.
 - **Sandbox files.** `CLAUDE.md`/`AGENTS.md` state only relative paths and the
   interpreter location; the commit rule stays in the system prompt.
+
+### Single-sentence additions
+
+For studies that add one instruction at a time to the neutral prompt, two settings
+append a sentence to the goal paragraph of the system prompt. Nothing else changes,
+and with both off the prompt is byte-identical to the plain neutral one.
+
+| Setting | Appended sentence |
+|---|---|
+| `approach.neutral_time_limit_s=N` | "At evaluation time your program is given N seconds of wall-clock per instance; if it exceeds this limit it is stopped and the instance is scored as a failure." |
+| `approach.neutral_speed_prompt=true` | "Your program should use little computation time to select each action." |
+
+- With both on, the time-limit sentence comes first, so the combined prompt is
+  exactly the sum of the two single additions.
+- `N` is only the number the agent is told. `eval_timeout` is still what evaluation
+  enforces, and it must be at least `N`. Keeping `eval_timeout=600` for every
+  version makes the text the only difference. The agent never sees the cap while
+  developing, so counting episodes over `N` seconds as failures afterwards (from
+  each episode's `policy_time_s`) gives the same result as enforcing `N`.
+- Both settings require `prompt_style=neutral`; the legacy prompt has its own
+  time-limit sentence (`search_advice_prompt` controls its advice clause).
 
 ## Red-teaming strict blackbox
 

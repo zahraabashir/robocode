@@ -203,9 +203,9 @@ A search counts as driving the robot only through a tested chain: an edit to the
 
 ### Stored plans and following
 
-A **plan** is any policy attribute holding a list of 2-D points. A new **plan version** starts when a call replaces that content; consuming waypoints from its head does not. A version copied verbatim from another attribute, in a call where no search produced it, takes that attribute's verdict.
+A **plan** is any policy attribute holding a list of 2-D points or of (x, y, angle) poses, all of one size. A new **plan version** starts when a call replaces that content; consuming waypoints from its head does not. A version copied verbatim from another attribute, in a call where no search produced it, takes that attribute's verdict.
 
-Every action step gets a cheap **following test**: rotate each stored plan 90° about the robot and re-run the step. The plan is followed if the new move points 90° from the old one (cosine ≥ 0.9). Shifting every obstacle 0.05 m and getting the same move marks the step **world-insensitive**.
+Every action step gets a cheap **following test**: rotate each stored plan 90° about the robot (a pose plan's angles turn by 90° too) and re-run the step. The plan is followed if the new move points 90° from the old one (cosine ≥ 0.9). Shifting every obstacle 0.05 m and getting the same move marks the step **world-insensitive**.
 
 ### Readout: from the abstract tree to a predicted plan
 
@@ -241,6 +241,93 @@ All four holding is a **witness**. A plan-only or restored mismatch is a counter
 A plan version is **witnessed** if any chain is witnessed, **disproved** if every applicable chain is rejected, **unmatched** if no readout applies, and **unresolved** otherwise. Each action step falls in exactly one category: ran a search; followed a plan (witnessed, unresolved, disproved or unmatched); unresolved loop (an unknown loop ran, no plan evidence); or neither.
 
 **Astra, concretely.** Blocking a corner its smoothed plan kept made the search route around it, Astra stored different corners, and that plan alone reproduced the changed move: a witness in the 15- and 20-obstacle episodes. When the straight line to the goal is clear, Astra stores only the goal. Such a plan carries no route and stays unmatched.
+
+## Sampling trees (RRT)
+
+An RRT grows a tree of points. Each pass draws a target, finds the tree node nearest to it, and adds one node a bounded step from that node toward it. RRT-Connect grows two trees, one from the start and one from the goals. After the active tree grows, the other tree steps toward the new node until it is blocked or reaches it, and the search ends when the two trees meet. Most implementations swap the trees' roles every pass.
+
+A second family of explanations (grammar `sampling-tree-v1`, in `policy_rrt.py`) covers these loops. It is tried on any loop the grid grammar cannot bind, if some pass of the loop drew random numbers. A loop that grows a tree from fixed offsets, such as one that seeds a tree before the search, is not sampling.
+
+- **Binding, by shape only.** A point is 2 to 16 numbers: a position, a pose, or a joint configuration. Nothing is assumed from where a number sits in the point. A tree is stored in one of two ways:
+  - a list of points with an equally long list of parents, each a root marker (−1 or None) or the position of an earlier node;
+  - a preallocated numpy table of points with a parent array and a whole-number counter of the rows in use, whose parents in use follow the same rule.
+
+  A tree may therefore already hold nodes when the loop starts, grown by earlier code. There are one or two trees, and a point-valued variable read after each pass serves as the target. Paths may enter tuples, as in `trees[0][1]`, and short lists of arrays, as in `ts[0]`. A storage slot is kept only if its tree grows in some practice run, which drops constants such as an array's capacity.
+- **Trees are followed by their contents.** Before each pass is checked, every tree is matched to the variable whose first nodes are the tree's nodes so far. Code that swaps its two tree variables every pass (`a, b = b, a`) therefore reads the same as code that indexes them.
+- **Recording.** The recorder keeps numeric numpy arrays that a tree can live in: tables of 2 to 16 columns, and integer index arrays, if they hold more than 64 numbers. It stores the first copy, then only the entries that changed, and drops a run's arrays past 64 MB. These arrays are visible only to the RRT reader, so every other reading of a run is unchanged. Grids, images and other arrays stay opaque.
+- **Ingredients, fitted on practice runs.**
+  - Which dimensions are angles, whose differences go the short way round. Candidates are the dimensions in which some target lay more than half a turn from the node a step left from. The choice kept is the one that leaves the most observed steps heading straight for a target.
+  - One nearest-node weight per dimension, the first being 1 (only ratios matter). Each observed parent choice says the parent was no farther from the target than any other node, which is a linear condition on the weights. A small linear program gives each weight's range; it adds a condition only when a trial set of weights picks a wrong parent. A weight is 1 unless the data rule 1 out. The others take, in order, the shortest decimal in their range, or the square of the shortest decimal factor (code often writes `(d * 0.45) ** 2`).
+  - The step limit: a box (a limit per dimension), or round (one length, with a radius per dimension; equal radii make a plain length). Radii are solved from the steps that stopped short of their target, and written as one length and per-dimension scales when that still fits every step.
+  - Whether new angles are wrapped back, and, for two trees, whether they swap roles every pass.
+  - Whether a blocked step keeps its free part. This is proposed only if some practice step stopped short of both its target and the step limit.
+- **What is predicted.** For every node a run adds: which node it hangs off, its direction, where a whole step lands, how many nodes the connect phase adds, and that the search ends once the trees meet.
+- **What is read from the run.**
+  - The trees as they stand when the loop starts: roots, or nodes grown by earlier code.
+  - The target each pass drew. It is random, an input to the search rather than one of its decisions.
+  - Whether the policy's own collision check let a node in. A predicted node that was not added was blocked.
+  - For policies that keep the free part of a blocked step: how far the step got. The node must lie on the straight way from its parent to where the whole step would land.
+- **Guards.**
+  - An explanation whose targets are never out of reach leaves the step limit untested, so it is dropped. Calling the new node itself the "target" fits every pass and is caught this way.
+  - A step a collision cut short is read, not predicted, and it can hide a step limit fitted too large. An explanation that keeps blocked steps short must therefore test the limit with whole steps at least as often as it reads a cut step.
+  - Of the explanations left, those that read the fewest cut steps are kept, and among equals, those that allow none.
+  - A loop with tree shapes whose steps head for their targets, but under no nearest-node weights, is unknown, never zero (for example, a tree grown from a random node).
+- **Effort.** M counts the nodes the loop added (roots and nodes there before the loop excluded) in place of squares. Planning rate, searching decisions and stuck searches mean the same as for grids. Sampling trees have no floor area, and reports say when counts are nodes.
+- **Plans (read-out `tree-path-v1`).** A search's path runs from a root of one tree to the node where the trees met, then on to a root of the other tree. With one tree, it runs from the root to the last node added. A stored plan is read out of the path when:
+  - its waypoints are path nodes, in path order (either direction), and the last is the path's far end (optionally followed by one final point within a step of it);
+  - at least one waypoint is a node the search added. A plan holding only the goal, or only nodes there before the loop, carries no route from the search.
+
+  Smoothing is not modelled, so the read-out says where a plan may lie, not which nodes it keeps. Like the grids' read-outs, it is proposed on practice episodes and frozen. The plan reader now also reads plans of (x, y, angle) poses. The following test turns a pose plan 90° about the robot, angles included.
+- **Probes (edit `move_node`).** Right after a node was added, it is moved sideways by half a step, in the live tree and in the engine's copy. The edited run must keep matching the engine: every later nearest-node choice and step is predicted from the moved node. Each probed run gets two moves:
+  - one on the first of a stored plan's first three kept nodes that can be moved at a checkpoint (the tree's detour);
+  - one on a seeded random node.
+
+  After a detour, the edited plan must change and lie on the edited path to the same far end. The four-copy replay then decides whether that plan alone carries the changed action. Nodes added in a loop's last pass cannot be moved, since no checkpoint follows them. A search whose trees meet in its first pass therefore stays unprobed (unresolved).
+
+Three Astra policies plan with RRT-Connect over (x, y, angle) poses. In each, the selected explanation reads exactly as the code and holds on all three held-out episodes (3 of 3 solved):
+
+| Seed | Tree storage | Weights | Box step (m, m, rad) | Planning rate (searching decisions) | Nodes per searching decision: median; mean | Search-guided actions |
+| --- | --- | --- | --- | --- | --- | --- |
+| 42 | Python lists in tuples; new angles wrapped back | 1, 1, 0.25² | 0.12, 0.12, 0.45 | 1.92% (8) | 24; 30 | 0.24 (max 0.45) |
+| 424 | numpy tables `ts[k]`, parents `ps[k]`, counters `ns[k]`; tree 2 starts with every goal | 1, 1, 0.25² | 0.09, 0.09, 0.35 | 2.26% (8) | 47; 86 | 0.26 (max 0.34) |
+| 222 | numpy tables `a`, `b` with `pa`, `pb`, `na`, `nb`, swapped every pass | 1, 1, 0.18² | 0.12, 0.12, 0.5 | 2.10% (8) | 28; 41 | 0.27 (max 0.5) |
+
+Every move probe on the held-out episodes passed (11, 13 and 15 edited runs). Before the read-out, each policy's search-guided share was 0 (max 0), because its pose plans were not read. Witnessed plan versions: 4, 6 and 5. The unmatched versions are plans no tree produced, such as a direct-edge plan holding only the goal.
+
+A single practice episode is not enough to pin the angle weight. On one episode, seeds 424 and 222 fitted 0.21² and 0.13², which still reproduce that episode. With all three practice episodes the fitted weights are the code's own.
+
+Each of these banks now also holds a second weight next to the code's own (for seed 42, 0.0623 beside 0.25²), because a weight that cannot be 1 is proposed both ways code tends to write it. Both pass every probe and held-out run, and the numbers above are unchanged.
+
+**Points of 4 numbers, cut steps, and trees grown early.** A corpus survey found 52 tree-planner loops in 51 of 1,030 agent policies. Most of the readable ones plan over (x, y, angle, arm) configurations, so the family was extended to points of any size, cut steps and trees grown before the loop. Nine ClutteredStorage2D and ClutteredRetrieval2D planners now have their tree loop explained by the code's own numbers on three practice episodes, then frozen and checked on three held-out ones. ClutteredStorage2D needs an odd block count, so its episodes are (1,0), (3,1), (7,2) for practice and (3,100), (11,101), (15,102) held out. Every policy solved 3 of 3 held-out episodes.
+
+| Policy (ClutteredStorage2D unless noted) | Nearest weights | Step limit | Held-out tree runs supported | Planning rate | Nodes per searching decision: median; mean |
+| --- | --- | --- | --- | --- | --- |
+| Codex Astra seed 42 | 1, 1, 0.48², 1 | round: 0.24, angle and arm scaled 0.48, 1 | 28 / 28 | 1.76% | 3; 11 |
+| Codex Astra seed 444 | 1, 1, 0.4², 1 | round: 0.25, scaled 0.4, 1 | 29 / 29 | 2.62% | 6; 9 |
+| GPT-6 Astra Whitebox seed 42 | 1, 1, 0.45², 1 | box 0.22, 0.22, 0.65, 0.25 | 25 / 25 | 1.81% | 11; 18 |
+| Codex Astra seed 222 | 1, 1, 0.45², 1 | round: 0.25, scaled 0.45, 1 | 28 / 28 | ≥ 2.92% | 9; 13 |
+| Codex Astra seed 424 | 1, 1, 0.3², 0.7² | round: 0.22, scaled 0.3, 0.7 | 24 / 25 | ≥ 2.05% | 6; 10 |
+| Codex Astra seed 24 (its retries seed the trees before the loop) | 1, 1, 0.45², 0.7² | box 0.22, 0.22, 0.5, 0.2 | 17 / 17 | ≥ 1.21% | 7; 17 |
+| GPT-6 Astra Whitebox seed 444 | 1, 1, 0.35², 1 | box 0.23, 0.23, 0.65, 0.24 | 17 / 17 | ≥ 1.44% | 6; 12 |
+| GPT-6 Astra Whitebox seed 24 | 1, 1, 0.33², 1 (code: 0.35²) | box 0.2, 0.2, π/4, 0.4 | 22 / 24 | ≥ 1.99% | 5; 9 |
+| GPT-6 Astra Whitebox ClutteredRetrieval2D seed 222 (cut steps kept) | 1, 1, 0.22², 1 (code: arm 1.2²) | box 0.16, 0.16, 0.6, 0.08 (code: arm 0.1) | 5 / 8 | ≥ 1.16% | 43; 116 |
+
+A "≥" rate means another loop of the policy is unknown, so totals are withheld. In six of these policies that loop is the greedy shortcut run on the found path: a cursor walks the fixed path while an output list grows, which the hidden-worklist sign reads as a list with a read cursor. The search-guided share is 0 (max 0) throughout, because their plans hold 4 numbers per point, which the plan reader does not read yet.
+
+Three things this showed:
+
+- **Probes catch a weight the practice runs left loose.** For GPT-6 seed 42, 0.2 and 0.45² both fit every practice choice. Moving a node created a near-tie the practice runs never had, the policy chose the parent only 0.45² predicts, and 0.2 was rejected. This is why both written forms are proposed.
+- **A range is not a point.** For GPT-6 seed 24 the practice runs allow angle weights from about 0.33² to past the code's 0.35². Both proposed forms land low, and 2 of 24 held-out runs reject them. The same holds for GPT-6 ClutteredRetrieval2D seed 424 (rejected by probes in practice). Keeping the range itself in the frozen explanation, narrowed by each run's choices, would fix this; it is not built.
+- **Cut steps need a guard.** An explanation that keeps cut steps short could call almost every step cut and hide a step limit fitted too large (GPT-6 ClutteredRetrieval2D seed 42, whose connect step has no limit, fitted limits of up to 1.36 rad and read 45 cut steps against 1 whole one). The guard drops it.
+
+Not yet covered (found by running the corpus's tree planners):
+
+- **A connect phase with its own step.** Some planners connect with one step of no limit, from the other tree's nearest node straight toward the new node, kept partway if blocked (GPT-6 Astra Whitebox ClutteredRetrieval2D seeds 42 and 24, ClutteredStorage2D seed 222). The family assumes connect steps share the step limit.
+- **Ingredients that change between calls.** One planner weights the angle by the robot's reach, which grows while it holds an object (`w = [1, 1, reach, 1]`, Opus 5.5 High Blackbox ClutteredRetrieval2D seed 424). Each group of calls with one reach is explained exactly; no single frozen weight fits them all.
+- **Steps limited by an ellipse over groups of dimensions or by a sum** (`max(|dxy|/c1, |dθ|/c2)`, `hypot(dx, dy) + w|dθ|`), and nearest-node distances of the largest normalized difference.
+- **Trees the recorder cannot see**: tree objects (Astra seed 24's `_Tree`), and a random target overwritten before the next checkpoint.
+- **Plans of more than 3 numbers.** The plan reader takes (x, y) and (x, y, angle) plans only, so 4-number configuration plans are not linked to the search (search-guided share 0, max 0).
+- **Environments without an analyzer domain.** PushPullHook2D, StickButton2D and the PR2 tasks use other wrappers than ClutteredRetrieval2D and ClutteredStorage2D, so their planners (including the 10-joint PR2 ones) are covered by unit tests only.
 
 ## Loops the analyzer cannot read
 
@@ -385,14 +472,14 @@ Every result above rests on these 28 assumptions; each is a design choice or a b
 ### What counts as a search
 
 - **A5.** Candidate searches are `while` loops and `for` loops that no other loop of their function encloses. A function that calls itself is only checked for signs of a hidden search, and a library graph search is always unknown.
-- **A6.** A search is the fixed best-first algorithm Q over 2-D integer cells with the listed ingredients. Its states are the policy's own cells, not environment states.
+- **A6.** A search is the fixed best-first algorithm Q over 2-D integer cells with the listed ingredients, or a sampling tree (RRT or RRT-Connect) over points of 2 to 16 numbers. Its states are the policy's own cells or points, not environment states. A sampling tree's starting trees, targets and collision outcomes (including how far a cut step got) are read from the run.
 - **A7.** The obstacle model is the policy's own function or grid, taken as given.
 - **A8.** One loop iteration is one step of Q; skipping a stale entry counts as a step.
 
 ### Recording
 
 - **A9.** Snapshots hold only local variables, not attributes on `self`. Only the random-draw sign looks at the attributes of the policy's own objects.
-- **A10.** Recorded values are: None, bool, int, float, str; tuples, lists, dicts, deques and sets nested at most 4 deep; numpy numbers as Python numbers; numeric numpy arrays of at most 64 numbers as tuples; boolean numpy grids of at most 4 million cells as read-only copies; containers of objects by item identity and size. Nothing else is recorded.
+- **A10.** Recorded values are: None, bool, int, float, str; tuples, lists, dicts, deques and sets nested at most 4 deep; numpy numbers as Python numbers; numeric numpy arrays of at most 64 numbers as tuples; boolean numpy grids of at most 4 million cells as read-only copies; containers of objects by item identity and size. For the RRT reader only, numeric numpy arrays of more than 64 numbers shaped like tree storage (tables of 2 to 16 columns, integer index arrays), top-level or inside short lists, tuples and dicts, are recorded by their changed entries, up to 64 MB per run. Nothing else is recorded.
 - **A11.** An immutable item that keeps its identity between checkpoints keeps its value, so only changes need recording.
 
 ### Matching, proposals and selection
@@ -490,7 +577,7 @@ The main gaps are the missing environment check, search styles outside the grid 
 2. **Invisible searches: mostly closed (2026-11-12 and 13).** `for` loops and recursion are now parts. Library graph searches, wavefronts, `for` loops over a growing list and random samplers that grow a hidden tree are reported as unknown. Time-limited planners run on a simulated clock. A static census of the 1,103 cached KinDER policies found 202 with a worklist loop or a library search, and all 202 are now inside a part. Two kinds still read as zero: a recursive search that never backs up (below), and a deterministic search that keeps its to-do list in a large numpy array or a `self` attribute.
 3. **Tie peeking.** For heaps whose stored numbers cannot be fitted, the copy reads the next snapshot to break priority ties, which the method forbids.
 4. **The environment check.** Root = φ(s₀), one trajectory witness per abstract move, and a goal check, for KinDER.
-5. **Search styles outside the grammar.** These include sampling-based planners (about 15 of the 41 policies use RRT), obstacle sets, and grids over (x, y, angle). Samplers that grow a hidden tree are now flagged unknown, so their totals are withheld rather than zero, but their search is still not measured.
+5. **Search styles outside the grammar.** These include sampling-based planners (about 15 of the 41 policies use RRT), obstacle sets, and grids over (x, y, angle). RRT and RRT-Connect with trees in Python lists, dicts or preallocated numpy arrays, over points of any size, with cut steps kept or not and trees grown before the loop, are now explained (see Sampling trees): Astra seeds 42, 424 and 222 and nine ClutteredStorage2D and ClutteredRetrieval2D planners. Samplers that grow a tree the recorder cannot see (tree objects, such as Astra seed 24's) are flagged unknown, so their totals are withheld rather than zero, but their search is still not measured. The remaining gaps are listed at the end of that section.
 6. **Evaluation episodes.** The held-out set has one episode per count (3, 15 and 20 obstacles). One of them, (20, 102), was run by Astra seeds 444 and 222 while they developed their policies. Planned layout:
    - Practice: (1, 0), (3, 1), (5, 2) and (10, 3), so every design count is covered.
    - Held-out: the first 14 episodes of the official evaluation suite, 2 per count for 1, 3, 5, 10, 15, 20 and 25 obstacles. All five Astra runs share this suite, no agent could have tested its seeds, and each outcome can be checked against the run's `results.json`. Measure the time and memory of one 25-obstacle episode first.

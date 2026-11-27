@@ -150,7 +150,8 @@ To develop and evaluate on the same levels instead, set `dev_levels` to all leve
   host cannot load, such as a C++ simulator's `.so` built in the Linux container
   and scored on macOS. They are moved to `sandbox/.foreign_native/` before the
   policy loads, so a policy that compiles its helper when it is missing rebuilds it
-  for the host. The rebuild time counts toward that episode's policy time. Before
+  for the host, inside its sandbox (scoring runs the policy with the sandbox as its
+  working directory). The rebuild time counts toward that episode's policy time. Before
   this, such a policy silently fell back to its slower path: v3-r1 and v3-r2 were
   scored 22/28 and 14/28, and score 28/28 each with their helpers rebuilt. A policy
   that cannot rebuild still runs without its helper; this field shows which runs to
