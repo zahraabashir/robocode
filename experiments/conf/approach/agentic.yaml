@@ -21,3 +21,12 @@ telemetry: false  # log the agent's env reset/set_state calls to a JSONL sink
 # legacy | neutral. neutral: fact-only prompt (no runtime/budget/strategy advice),
 # strict blackbox only; pair with eval_timeout=600. See docs/blackbox.md.
 prompt_style: legacy
+# Single-sentence additions to the neutral prompt (prompt_style=neutral only).
+# neutral_time_limit_s: N states "your program is given N seconds of wall-clock per
+#   instance; if it exceeds this limit it is stopped and the instance is scored as a
+#   failure". N is only the number told; eval_timeout is still what evaluation
+#   enforces and must be >= N.
+# neutral_speed_prompt: true adds "Your program should use little computation time
+#   to select each action."
+neutral_time_limit_s: null
+neutral_speed_prompt: false

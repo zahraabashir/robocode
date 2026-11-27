@@ -92,6 +92,8 @@ class GeneratedProgramApproach(BaseApproach[_ObsType, _ActType]):
         max_steps: int | None = None,
         eval_timeout: float = 30.0,
         prompt_style: str = "legacy",
+        neutral_time_limit_s: float | None = None,
+        neutral_speed_prompt: bool = False,
         **kwargs: Any,
     ) -> None:
         super().__init__(
@@ -169,6 +171,25 @@ class GeneratedProgramApproach(BaseApproach[_ObsType, _ActType]):
                 f"prompt_style must be one of {PROMPT_STYLES}, got {prompt_style!r}"
             )
         self._neutral = prompt_style == "neutral"
+        self._neutral_time_limit_s = neutral_time_limit_s
+        self._neutral_speed_prompt = neutral_speed_prompt
+        if not self._neutral and (
+            neutral_time_limit_s is not None or neutral_speed_prompt
+        ):
+            raise ValueError(
+                "neutral_time_limit_s and neutral_speed_prompt add sentences to "
+                "prompt_style=neutral only; the legacy prompt has its own time limit"
+            )
+        if neutral_time_limit_s is not None:
+            if neutral_time_limit_s <= 0:
+                raise ValueError(
+                    f"neutral_time_limit_s must be positive, got {neutral_time_limit_s}"
+                )
+            if neutral_time_limit_s > eval_timeout:
+                raise ValueError(
+                    f"neutral_time_limit_s={neutral_time_limit_s:g} states more time "
+                    f"than evaluation allows (eval_timeout={eval_timeout:g})"
+                )
         if self._neutral:
             if not blackbox_strict:
                 raise ValueError(
@@ -182,7 +203,10 @@ class GeneratedProgramApproach(BaseApproach[_ObsType, _ActType]):
                 )
             if max_steps is None:
                 raise ValueError("prompt_style=neutral requires max_steps")
-            if eval_timeout < NEUTRAL_MIN_EVAL_TIMEOUT_S:
+            if (
+                neutral_time_limit_s is None
+                and eval_timeout < NEUTRAL_MIN_EVAL_TIMEOUT_S
+            ):
                 logger.warning(
                     "prompt_style=neutral states no runtime limit, but eval_timeout=%s "
                     "s stops programs early; the neutral protocol uses eval_timeout=%g "
@@ -302,7 +326,11 @@ class GeneratedProgramApproach(BaseApproach[_ObsType, _ActType]):
             backend_name=backend_name,
             dict_obs=self._dict_obs,
         )
-        system_prompt = prompts.build_neutral_system_prompt(backend_name=backend_name)
+        system_prompt = prompts.build_neutral_system_prompt(
+            backend_name=backend_name,
+            time_limit_s=self._neutral_time_limit_s,
+            speed=self._neutral_speed_prompt,
+        )
         return prompt, system_prompt, {"env_client.py": ENV_CLIENT_SRC}
 
     def _run_sandbox(

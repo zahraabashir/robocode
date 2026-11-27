@@ -296,6 +296,114 @@ def test_neutral_warns_about_a_short_eval_cutoff(
 
 
 # ---------------------------------------------------------------------------
+# Single-sentence additions (Pareto-front study)
+# ---------------------------------------------------------------------------
+
+_LIMIT_60 = (
+    "At evaluation time your program is given 60 seconds of wall-clock per instance; "
+    "if it exceeds this limit it is stopped and the instance is scored as a failure."
+)
+_SPEED = "Your program should use little computation time to select each action."
+
+# Round-1 versions: approach overrides and the sentences appended to the goal.
+_VERSIONS: dict[str, tuple[dict[str, Any], tuple[str, ...]]] = {
+    "N": ({}, ()),
+    "N+L": ({"neutral_time_limit_s": 60}, (_LIMIT_60,)),
+    "N+S": ({"neutral_speed_prompt": True}, (_SPEED,)),
+    "N+LS": (
+        {"neutral_time_limit_s": 60, "neutral_speed_prompt": True},
+        (_LIMIT_60, _SPEED),
+    ),
+}
+
+
+@pytest.mark.parametrize("backend_name", ["claude", "codex", "opencode"])
+def test_neutral_additions_off_is_the_plain_neutral_prompt(backend_name: str) -> None:
+    """With no additions the prompt is byte-identical to the plain neutral one."""
+    plain = prompts.build_neutral_system_prompt(backend_name=backend_name)
+    off = prompts.build_neutral_system_prompt(
+        backend_name=backend_name, time_limit_s=None, speed=False
+    )
+    assert off == plain
+    assert prompts.neutral_goal() == prompts.NEUTRAL_GOAL
+
+
+@pytest.mark.parametrize("version", list(_VERSIONS))
+def test_each_version_differs_from_neutral_only_by_its_sentences(version: str) -> None:
+    """Only the system prompt's goal paragraph changes, by exactly the added text."""
+    overrides, added = _VERSIONS[version]
+    # pylint: disable=protected-access
+    task0, system0, files0 = AgenticApproach(**_strict_args())._build_agentic_prompts()
+    task, system, files = AgenticApproach(
+        **_strict_args(**overrides)
+    )._build_agentic_prompts()
+    assert task == task0
+    assert files == files0
+    goal = " ".join((prompts.NEUTRAL_GOAL, *added))
+    assert system == system0.replace(prompts.NEUTRAL_GOAL, goal, 1)
+    for sentence in added:
+        assert system.count(sentence) == 1
+    # "budget" stays reserved for the model budget (a later addition).
+    assert "budget" not in system.lower()
+
+
+def test_combined_version_is_the_sum_of_its_parts() -> None:
+    """N+LS appends the N+L sentence and then the N+S sentence, word for word."""
+    both = prompts.neutral_goal(time_limit_s=60, speed=True)
+    assert both == prompts.neutral_goal(time_limit_s=60) + " " + _SPEED
+    assert both == f"{prompts.NEUTRAL_GOAL} {_LIMIT_60} {_SPEED}"
+
+
+@pytest.mark.parametrize(
+    "seconds,text", [(60, "60 seconds"), (60.0, "60 seconds"), (1.5, "1.5 seconds")]
+)
+def test_time_limit_states_the_given_number(seconds: float, text: str) -> None:
+    """The stated number is printed as given, without a trailing .0."""
+    assert f"given {text} of wall-clock" in prompts.neutral_goal(time_limit_s=seconds)
+
+
+def test_stated_limit_is_independent_of_the_enforced_cap() -> None:
+    """The prompt states neutral_time_limit_s, not eval_timeout."""
+    approach = AgenticApproach(
+        **_strict_args(neutral_time_limit_s=60, eval_timeout=600.0)
+    )
+    _, system, _ = approach._build_agentic_prompts()  # pylint: disable=protected-access
+    assert "given 60 seconds" in system
+    assert "600" not in system
+
+
+@pytest.mark.parametrize(
+    "overrides,message",
+    [
+        (
+            {"prompt_style": "legacy", "neutral_time_limit_s": 60},
+            "prompt_style=neutral only",
+        ),
+        (
+            {"prompt_style": "legacy", "neutral_speed_prompt": True},
+            "prompt_style=neutral only",
+        ),
+        ({"neutral_time_limit_s": 0}, "must be positive"),
+        ({"neutral_time_limit_s": 900}, "states more time than evaluation allows"),
+    ],
+)
+def test_neutral_additions_reject_inconsistent_setups(
+    overrides: dict[str, Any], message: str
+) -> None:
+    """Additions need the neutral prompt and a stated limit within the real cap."""
+    with pytest.raises(ValueError, match=message):
+        AgenticApproach(**_strict_args(**overrides))
+
+
+def test_stated_limit_matching_the_cutoff_is_not_a_hidden_budget(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A cutoff equal to the stated limit is no unstated runtime budget."""
+    AgenticApproach(**_strict_args(eval_timeout=60.0, neutral_time_limit_s=60))
+    assert "safety cap" not in caplog.text
+
+
+# ---------------------------------------------------------------------------
 # Step limit: development server and evaluation loop
 # ---------------------------------------------------------------------------
 

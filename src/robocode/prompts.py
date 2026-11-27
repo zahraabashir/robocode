@@ -1176,6 +1176,36 @@ NEUTRAL_GOAL = (
     "`approach.py` contains when the run ends is what gets evaluated."
 )
 
+# Single-sentence additions to the neutral prompt (Pareto-front study). Each run turns
+# on any subset; they are appended to the goal paragraph in this order, so a combined
+# version is exactly the sum of its single-addition versions. The time-limit sentence
+# is the legacy eval-budget clause without its efficiency advice, with "this budget"
+# changed to "this limit" so that "budget" is free for the model budget.
+NEUTRAL_TIME_LIMIT_TEMPLATE = (
+    "At evaluation time your program is given {seconds:g} seconds of wall-clock per "
+    "instance; if it exceeds this limit it is stopped and the instance is scored as "
+    "a failure."
+)
+NEUTRAL_SPEED_SENTENCE = (
+    "Your program should use little computation time to select each action."
+)
+
+
+def neutral_goal(*, time_limit_s: float | None = None, speed: bool = False) -> str:
+    """The neutral goal paragraph plus the additions a run turns on.
+
+    *time_limit_s* states that many seconds of wall-clock per instance (the number
+    told, which may be below the enforced ``eval_timeout``); *speed* adds the request
+    to use little computation time per action. With neither, it is ``NEUTRAL_GOAL``.
+    """
+    parts = [NEUTRAL_GOAL]
+    if time_limit_s is not None:
+        parts.append(NEUTRAL_TIME_LIMIT_TEMPLATE.format(seconds=time_limit_s))
+    if speed:
+        parts.append(NEUTRAL_SPEED_SENTENCE)
+    return " ".join(parts)
+
+
 _NEUTRAL_FILES = (
     "Write all files to the current working directory using relative paths only. "
 )
@@ -1297,12 +1327,17 @@ def _drop_markdown_sections(text: str, headings: tuple[str, ...]) -> str:
     return "".join(kept)
 
 
-def build_neutral_system_prompt(*, backend_name: str) -> str:
+def build_neutral_system_prompt(
+    *, backend_name: str, time_limit_s: float | None = None, speed: bool = False
+) -> str:
     """The neutral system prompt: goal and scoring facts, files, version control.
 
-    It names no wall-clock or model budget and no stopping rule.
+    By default it names no wall-clock or model budget and no stopping rule;
+    *time_limit_s* and *speed* append the study's single-sentence additions to the
+    goal paragraph (see :func:`neutral_goal`).
     """
-    parts = [NEUTRAL_GOAL, (_NEUTRAL_FILES + _VERSION_CONTROL).rstrip()]
+    goal = neutral_goal(time_limit_s=time_limit_s, speed=speed)
+    parts = [goal, (_NEUTRAL_FILES + _VERSION_CONTROL).rstrip()]
     if backend_name in _NEUTRAL_BACKEND_FACTS:
         parts.append(_NEUTRAL_BACKEND_FACTS[backend_name])
     return "\n\n".join(parts)
