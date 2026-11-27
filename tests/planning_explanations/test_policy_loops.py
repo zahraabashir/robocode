@@ -493,6 +493,61 @@ ARRAY_RRT = (
 )
 
 
+# The same RRT with its tree inside an object of the policy's own class, kept in
+# a list and grown by a method (as in Astra seed 24). The recorder does not copy
+# object attributes, so the tree is hidden, and seen only through the list.
+OBJECT_RRT = (
+    ARRAY_RRT.replace(
+        "class GeneratedApproach",
+        "class Tree:\n"
+        "    def __init__(self, root):\n"
+        "        self.nodes = np.zeros((600, 2))\n"
+        "        self.parent = np.full(600, -1)\n"
+        "        self.nodes[0], self.n = root, 1\n\n"
+        "    def add(self, point, parent):\n"
+        "        self.nodes[self.n], self.parent[self.n] = point, parent\n"
+        "        self.n += 1\n\n\n"
+        "class GeneratedApproach",
+    )
+    .replace(
+        """        nodes = np.zeros((600, 2))
+        parent = np.full(600, -1)
+        nodes[0], n = start, 1
+        for _ in range(500):
+            if self.rng.random() < 0.2:
+                q = np.asarray(goal)
+            else:
+                q = self.rng.uniform(0.1, 2.4, size=2)
+            i = int(np.argmin(np.hypot(*(nodes[:n] - q).T)))
+            step = q - nodes[i]
+            new = nodes[i] + step * min(1.0, 0.1 / max(math.hypot(*step), 1e-9))
+            if not self._free(new, obstacles):
+                continue
+            nodes[n], parent[n] = new, i
+            n += 1
+""",
+        """        trees = [Tree(start)]
+        for _ in range(500):
+            if self.rng.random() < 0.2:
+                q = np.asarray(goal)
+            else:
+                q = self.rng.uniform(0.1, 2.4, size=2)
+            i = int(np.argmin(np.hypot(*(trees[0].nodes[: trees[0].n] - q).T)))
+            step = q - trees[0].nodes[i]
+            new = trees[0].nodes[i] + step * min(1.0, 0.1 / max(math.hypot(*step), 1e-9))
+            if not self._free(new, obstacles):
+                continue
+            trees[0].add(new, i)
+""",
+    )
+    .replace(
+        "        path, k = [], n - 1\n",
+        "        nodes, parent, n = trees[0].nodes, trees[0].parent, trees[0].n\n"
+        "        path, k = [], n - 1\n",
+    )
+)
+
+
 # Holds a generator it does not draw from in its object loop, and draws random
 # numbers in another loop that only bumps a counter on itself.
 RNG_BYSTANDER = (
@@ -1079,6 +1134,11 @@ class WatchedForLoopTest(unittest.TestCase):
             "    use(path)\n": {"x"},
             # An alias of outside state is still inspected.
             "while True:\n    q = self.open\n    node = pop(q)\n": {"node"},
+            # Also when unpacked from a tuple (Astra seed 24's two trees);
+            # a new value unpacked beside it is still local.
+            "while True:\n"
+            "    active, other, k = trees[s], trees[1 - s], f(s)\n"
+            "    grow(active, other, k)\n": {"k"},
         }
         for source, expected in cases.items():
             self.assertEqual(iteration_local(loop_of(source)), expected, source)
@@ -1113,6 +1173,16 @@ class WatchedForLoopTest(unittest.TestCase):
             loop_of("while frontier:\n    frontier = []\n    x = f()\n")
         )
         self.assertEqual(fresh, ["x"])
+        # Unpacking is read name by name: an alias stays inspected, and a name
+        # the right-hand side reads (the old x) carries state.
+        fresh = fresh_names(
+            loop_of(
+                "while True:\n"
+                "    a, b, c = trees[0], f(), g()\n"
+                "    x, y = y + 1, x + 1\n"
+            )
+        )
+        self.assertEqual(fresh, ["b", "c"])
 
 
 class IteratedQueueTest(unittest.TestCase):
@@ -1204,18 +1274,31 @@ class RandomHiddenStateTest(unittest.TestCase):
     def setUpClass(cls):
         cls.program = PolicyProgram(ARRAY_RRT)
         cls.bank = discover_policy(cls.program, DiscWorld(), ((1, 0),), ((3, 100),))
+        cls.objects = PolicyProgram(OBJECT_RRT)
+        cls.object_bank = discover_policy(
+            cls.objects, DiscWorld(), ((1, 0),), ((3, 100),)
+        )
 
-    def part(self, text):
+    def part(self, text, program=None, bank=None):
         """The part whose first line contains `text`."""
-        (site,) = [s for s, i in self.program.sites.items() if text in i["source"]]
-        return self.bank.parts[site]["status"], self.bank.audit["parts"][site]
+        program, bank = program or self.program, bank or self.bank
+        (site,) = [s for s, i in program.sites.items() if text in i["source"]]
+        return bank.parts[site]["status"], bank.audit["parts"][site]
 
-    def test_an_rrt_in_numpy_arrays_is_unknown_not_zero(self):
-        """Its nodes and parents are arrays the recorder does not copy."""
-        status, audit = self.part("for _ in range(500)")
+    def test_an_rrt_in_numpy_arrays_is_explained(self):
+        """Arrays shaped like a tree are recorded, so the RRT family reads it."""
+        status, _ = self.part("for _ in range(500)")
+        self.assertEqual(status, "search")
+
+    def test_an_rrt_in_an_object_held_in_a_list_is_unknown_not_zero(self):
+        """Object attributes are not recorded; the tree's arrays change while
+        the loop draws random numbers, seen through the list holding it."""
+        status, audit = self.part("for _ in range(500)", self.objects, self.object_bank)
         self.assertEqual(status, UNREADABLE)
         self.assertEqual(audit["unreadable"], "random_with_hidden_state")
-        self.assertIn(audit["worklist"]["worklist"], ("nodes", "parent"))
+        self.assertIn(
+            audit["worklist"]["worklist"], ("trees[0].nodes", "trees[0].parent")
+        )
 
     def test_the_loop_that_calls_the_planner_is_not_flagged(self):
         """The planner's draws belong to the planner's own loop."""

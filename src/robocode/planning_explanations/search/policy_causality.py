@@ -600,6 +600,13 @@ def finish_chains(versions) -> None:
             version.update(
                 causal_status="unresolved", causal_reason="unexplained_loop_in_call"
             )
+        elif version.get("unlinked_search_in_call"):
+            # A sampling tree (RRT) ran in this call; plans are not yet read
+            # out of its trees, so the plan may come from it.
+            version.update(
+                causal_status="unresolved",
+                causal_reason="sampling_tree_without_readout",
+            )
         else:
             version.update(
                 causal_status="unmatched",

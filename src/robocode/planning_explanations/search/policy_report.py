@@ -8,7 +8,7 @@ import json
 from dataclasses import asdict
 from pathlib import Path
 
-from .policy_discovery import DEPTH, EFFORT, UNREADABLE, FrozenPolicyBank
+from .policy_discovery import DEPTH, EFFORT, UNREADABLE, FrozenPolicyBank, sampling
 from .policy_runner import PolicyProgram, site_order
 
 # The finding written for a policy that could not be analysed at all.
@@ -152,7 +152,18 @@ RULES = (
     "horizon) and calls running a loop never seen in development. Disproved plans "
     "(the edited search kept the endpoint, yet the stored plan was not the "
     "predicted one) and unmatched plans (no frozen readout reads them as a "
-    "complete search path) count in neither end."
+    "complete search path) count in neither end. "
+    "A sampling-tree (RRT) part counts M = the nodes it added to its trees (roots "
+    "excluded) in place of squares, with no floor area; its explanation predicts "
+    "every node added from the target each pass drew and whether the policy's own "
+    "collision check let the node in, both read from the run. RRT runs get no "
+    "paired edits yet, and plans are not yet read out of RRT trees, so a plan "
+    "stored in a call that ran one has unresolved provenance."
+)
+
+SAMPLING_NOTE = (
+    "Sampling-tree (RRT) parts count tree nodes added, not grid squares, and have "
+    "no floor area."
 )
 
 
@@ -295,6 +306,41 @@ HEADLINE_HEADERS = [
 ]
 
 
+RRT_HEADERS = [
+    "Part",
+    "Trees",
+    "Turns",
+    "Nearest-node weights",
+    "Wrapped dimensions",
+    "Step limit",
+    "Limits",
+    "Wrap new nodes",
+    "Mapping",
+]
+
+
+def _rrt_row(site: str, part: dict, identifier: str | None) -> list:
+    chosen = next((e for e in part["explanations"] if e.identifier == identifier), None)
+    if chosen is None:
+        return [site] + [None] * 8
+    spec, mapping = chosen.spec, chosen.mapping
+    trees = "; ".join(
+        f"nodes={n}, parents={p}" + (f", rows in use={c}" if c else "")
+        for n, p, c in mapping.slots
+    )
+    return [
+        site,
+        spec.trees,
+        spec.turns,
+        list(spec.weights),
+        list(spec.wrap) or None,
+        "box" if spec.norm == "max" else "length",
+        list(spec.caps),
+        spec.wrap_new,
+        f"{trees}; target={mapping.target}",
+    ]
+
+
 def _spec_row(site: str, part: dict, identifier: str | None) -> list:
     chosen = next((e for e in part["explanations"] if e.identifier == identifier), None)
     if chosen is None:
@@ -356,8 +402,15 @@ def save_policy_report(
     spec_rows = [
         _spec_row(site, part, part.get("selected"))
         for site, part in sorted(bank.parts.items())
-        if part["status"] == "search"
+        if part["status"] == "search" and not sampling(part)
     ]
+    rrt_rows = [
+        _rrt_row(site, part, part.get("selected"))
+        for site, part in sorted(bank.parts.items())
+        if part["status"] == "search" and sampling(part)
+    ]
+    counts_nodes = "node" in summary.get("units", ())
+    notes = [SAMPLING_NOTE] if counts_nodes else []
     episode_rows, part_episode_rows, headline_rows = [], [], []
     for episode in validation["episodes"]:
         program_row = episode["accounting"]["program"]
@@ -582,6 +635,7 @@ def save_policy_report(
         "",
         *markdown(HEADLINE_HEADERS, headline_rows),
         "",
+        *(line for note in notes for line in (note, "")),
         "## Parts",
         "",
         *markdown(part_headers, part_rows),
@@ -590,6 +644,11 @@ def save_policy_report(
         "",
         *markdown(spec_headers, spec_rows),
         "",
+        *(
+            ["### Sampling trees (RRT)", "", *markdown(RRT_HEADERS, rrt_rows), ""]
+            if rrt_rows
+            else []
+        ),
         "## Program level, per validation episode",
         "",
         *markdown(episode_headers, episode_rows),
@@ -640,6 +699,7 @@ def save_policy_report(
         f"<code>{bank.fingerprint[:16]}</code> was written before any of them ran.</p>",
         "<h2>Search effort and use</h2>",
         _table(HEADLINE_HEADERS, headline_rows),
+        "".join(f"<p>{html.escape(note)}</p>" for note in notes),
         "<p>A <b>part</b> is a loop, a self-recursive function or a library graph-search "
         "call; a <b>run</b> is one execution of it. "
         "A run's inputs are read at its first loop checkpoint; every later iteration is predicted "
@@ -649,6 +709,11 @@ def save_policy_report(
         _table(part_headers, part_rows),
         "<h2>Preselected explanations</h2>",
         _table(spec_headers, spec_rows),
+        (
+            "<h3>Sampling trees (RRT)</h3>" + _table(RRT_HEADERS, rrt_rows)
+            if rrt_rows
+            else ""
+        ),
         "<h2>Program level, per validation episode</h2>",
         f"<p>{html.escape(RULES)}</p>",
         _table(episode_headers, episode_rows),
@@ -737,6 +802,7 @@ def save_policy_report(
         "fixture_ground_truth": fixture_truth,
         "finding": finding,
         "complete": summary["complete"],
+        "units": summary.get("units", []),
         "solved": f"{summary['solved']}/{summary['episodes']}",
         **{
             f"mean_{k}": _fmt(mean.get(k), 4 if k == "planning_rate" else 2)

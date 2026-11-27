@@ -278,6 +278,8 @@ def metrics(run_dir: Path) -> dict:
         "followed_low": summary.get("mean_followed_plan_share"),
         "followed_high": summary.get("mean_followed_plan_share_max"),
         "searched_share": summary.get("mean_searched_share"),
+        # Grid searches count squares; sampling trees (RRT) count nodes added.
+        "units": summary.get("units") or [],
         "max_depth": (
             summary.get("max_expanded_depth")
             if summary.get("max_expanded_depth") is not None
@@ -628,12 +630,28 @@ def plot_score(plt, history, out: Path, compare: dict | None) -> Path:
     return path
 
 
+def size_label(histories) -> str:
+    """What a searching decision's size counts: grid squares, RRT nodes, or both."""
+    units = {u for history in histories for v in history for u in v.get("units", ())}
+    if units == {"node"}:
+        return "Tree nodes added per\nsearching decision (median)"
+    if "node" in units:
+        return "Squares (grid) or nodes (RRT)\nper searching decision (median)"
+    return "Squares per searching\ndecision (median)"
+
+
+def _size(v: dict) -> str:
+    """A version's median decision size, with its unit when it counts nodes."""
+    text = _fmt(v, "squares_median", 0)
+    return f"{text} nodes" if "node" in v.get("units", ()) else text
+
+
 def plot_effort(plt, history, out: Path) -> Path:
     """How often it plans, how big a planning step is, and stuck searches."""
     fig, axes = plt.subplots(3, 1, figsize=(11, 7.6), sharex=True)
     panels = (
         ("planning_rate_pct", "Planning rate (% of calls)"),
-        ("squares_median", "Squares per searching\ndecision (median)"),
+        ("squares_median", size_label([history])),
         ("stuck_searches", "Stuck searches\n(3 episodes)"),
     )
     for ax, (key, label) in zip(axes, panels):
@@ -1208,7 +1226,7 @@ def findings(history: list[dict], compare: Path | None) -> str:
             f"{v['lines']} | "
             f"{verdict} | {_fmt(v, 'planning_rate_pct')}% | "
             f"{_fmt(v, 'searching_decisions')} | {_fmt(v, 'stuck_searches')} | "
-            f"{_fmt(v, 'squares_median', 0)} | {_fmt(v, 'prev_planning_score')} | "
+            f"{_size(v)} | {_fmt(v, 'prev_planning_score')} | "
             f"{share} | "
             f"{'—' if v.get('solved') is None else str(v['solved']) + '/3'} |"
         )
@@ -1276,7 +1294,7 @@ def compare_histories(args: argparse.Namespace) -> None:
     fig, axes = plt.subplots(2, 1, figsize=(11, 7), sharex=True)
     panels = (
         ("planning_rate_pct", "Planning rate (% of calls)"),
-        ("squares_median", "Squares per searching\ndecision (median)"),
+        ("squares_median", size_label([h for _, h, _, _ in series])),
     )
     for ax, (key, ylabel) in zip(axes, panels):
         for slot, (label, history, versions, start) in enumerate(series):

@@ -46,6 +46,7 @@ already accounts for.
 # pylint: disable=unidiomatic-typecheck
 
 import json
+import re
 from collections import Counter, deque
 
 from .policy_runner import boolean_grid
@@ -344,7 +345,8 @@ def worklist_signature(
                 "omitted": omitted,
             }
     for names in getattr(run.capture, "random_changes", ()):
-        kept = sorted(n for n in names if n.split(".", 1)[0] not in ignore)
+        # A hidden path (`self.tree`, `trees[0].q`) belongs to its variable.
+        kept = sorted(n for n in names if re.split(r"[.[]", n, 1)[0] not in ignore)
         if kept:
             return {
                 "worklist": kept[0],

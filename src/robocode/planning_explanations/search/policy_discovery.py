@@ -40,6 +40,23 @@ from .policy_causality import (
     propose_rules,
 )
 from .policy_fit import fit_role
+from .policy_rrt import (
+    RRT_GRAMMAR,
+    RrtExplanation,
+    compare_rrt,
+    fewest_read,
+    mostly_read,
+    rrt_bindings,
+    rrt_from_data,
+    rrt_proposals,
+)
+from .policy_rrt_plans import (
+    TREE_READOUT,
+    check_tree_chain,
+    check_tree_edit,
+    on_tree_path,
+    tree_detours,
+)
 from .policy_runner import (
     CallRecord,
     PolicyProgram,
@@ -77,6 +94,35 @@ from .selectors import inventory, parse
 def digest(value: dict) -> str:
     """Hash a portable JSON manifest, independent of dictionary insertion order."""
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def compare(explanation, run: RunRecord) -> tuple[dict, object]:
+    """Step an explanation's engine beside a run: a grid search or a sampling tree."""
+    if isinstance(explanation, RrtExplanation):
+        return compare_rrt(explanation, run)
+    return compare_run(explanation, run)
+
+
+def load_explanation(data: dict):
+    """A frozen explanation of either family."""
+    if data.get("family") == "rrt":
+        return rrt_from_data(data)
+    return explanation_from_data(data)
+
+
+def mapping_paths(explanation) -> tuple[str, ...]:
+    """Every value an explanation's mapping reads."""
+    if isinstance(explanation, RrtExplanation):
+        return explanation.mapping.selectors
+    m = explanation.mapping
+    return tuple(
+        s for s in (m.root, m.frontier, m.parents, m.costs, m.goal, m.model) if s
+    )
+
+
+def sampling(part: dict) -> bool:
+    """A part explained as a sampling tree (RRT): no paired edits or plan links yet."""
+    return any(isinstance(e, RrtExplanation) for e in part.get("explanations", ()))
 
 
 RUN_SELECTION = (
@@ -119,7 +165,7 @@ LOOP_RULES = (
     "explained search nested in the loop maps. These are bounded representation checks. "
     "Validation runs of not-search-shaped parts are re-checked the same way"
 )
-BANK_SCHEMA = 12
+BANK_SCHEMA = 14
 LIBRARY = "library_search"
 # A call following a cached plan takes the strongest evidence among the plan
 # versions it follows, in this order.
@@ -162,10 +208,11 @@ DECISION_STATS = ("squares", "floor", "searches")
 def decisions(runs: list[dict]) -> tuple[list[dict], int, int]:
     """Searching decisions, stuck searches, and calls whose searches all got stuck.
 
-    A decision is one policy call. Each supported search run counts M = N - 1
+    A decision is one policy call. Each supported grid search run counts M = N - 1
     squares, the distinct states it expanded beyond its own start (the start is
-    subtracted once per search, since every search starts afresh). A run with
-    M = 0 is stuck: it never left its start square. A searching decision is a
+    subtracted once per search, since every search starts afresh); a sampling tree
+    (RRT) counts M = the nodes it added to its trees, roots excluded. A run with
+    M = 0 is stuck: it never left its start. A searching decision is a
     call with at least one run that got beyond its start; its squares, floor
     (squares times the square's area, from the plan read-out) and searches are
     summed over those runs.
@@ -175,7 +222,8 @@ def decisions(runs: list[dict]) -> tuple[list[dict], int, int]:
     for run in runs:
         if run["status"] != "supported":
             continue
-        squares = max(run["features"]["N"] - 1, 0)
+        features = run["features"]
+        squares = max(features.get("M", features["N"] - 1), 0)
         if squares == 0:
             stuck += 1
             stuck_calls.add(run["call"])
@@ -266,9 +314,7 @@ def ignored_names(program: PolicyProgram, site: str, parts: dict) -> frozenset:
         if parent != site:
             continue
         for explanation in part["explanations"]:
-            m = explanation.mapping
-            selectors = (m.root, m.frontier, m.parents, m.costs, m.goal, m.model)
-            names.update(parse(s)[0] for s in selectors if s)
+            names.update(parse(s)[0] for s in mapping_paths(explanation))
     return frozenset(names)
 
 
@@ -575,6 +621,7 @@ class FrozenPolicyBank:
         return {
             "schema": BANK_SCHEMA,
             "grammar": GRAMMAR,
+            "rrt_grammar": RRT_GRAMMAR,
             "domain": self.domain,
             "source_digest": self.source_digest,
             "development": [list(c) for c in self.development],
@@ -622,17 +669,15 @@ def load_policy_bank(path: Path) -> FrozenPolicyBank:
     data = json.loads(path.read_text())
     if data.get("schema") != BANK_SCHEMA:
         raise ValueError(
-            f"Rediscover this bank: schema {BANK_SCHEMA} proposes move tables, "
-            "heuristic weights and heap-entry numbers from development runs, reads "
-            "boolean-grid models, records small numpy arrays and tuples of lists, "
-            "and reads partial (smoothed) plans and point arrays"
+            f"Rediscover this bank: schema {BANK_SCHEMA} also explains sampling "
+            "trees (RRT and RRT-Connect) and counts their nodes"
         )
-    if data.get("grammar") != GRAMMAR:
+    if data.get("grammar") != GRAMMAR or data.get("rrt_grammar") != RRT_GRAMMAR:
         raise ValueError("Frozen bank uses a different grammar")
     parts = {
         site: {
             "status": part["status"],
-            "explanations": [explanation_from_data(e) for e in part["explanations"]],
+            "explanations": [load_explanation(e) for e in part["explanations"]],
             "selected": part["selected"],
             "readout": part["readout"],
             "plan_rules": part["plan_rules"],
@@ -760,7 +805,7 @@ class EpisodeAnalyzer:
         for replay in self.replays:
             replay.step(self.program, self.domain, call, state, extra, search_sites)
         self.replays = [r for r in self.replays if r.evidence["status"] == "pending"]
-        trees = []
+        trees, sampled_trees = [], []
         statuses = set()
         unexplained = False
         for run in call.runs:
@@ -774,11 +819,14 @@ class EpisodeAnalyzer:
                 entry["status"] != "supported"
                 and entry["part_status"] != "not_search_shaped"
             )
-            if tree is not None:
+            if isinstance(tree, GridSearch):
                 functions = point_functions(run.capture.callables, after)
                 entry["cell_size"] = self._cell_size(entry["site"], tree, functions)
                 trees.append((entry, tree, functions))
-        self._versions(call, trees, after, unexplained)
+            elif tree is not None:
+                entry["cell_size"] = None
+                sampled_trees.append((entry, tree))
+        self._versions(call, trees, after, unexplained, sampled_trees)
         if call.method == "get_action":
             self.calls.append(self._classify(call, (policy, state, extra), statuses))
         # Release frames only now: probes of a later run replay the earlier ones.
@@ -786,7 +834,7 @@ class EpisodeAnalyzer:
             run.capture.release()
         self.executions.clear()
 
-    def _run(self, call, run, before, after) -> tuple[dict, GridSearch | None]:
+    def _run(self, call, run, before, after) -> tuple[dict, object]:
         index = self.part_index.get(run.site, 0)
         self.part_index[run.site] = index + 1
         part = self.parts.get(run.site)
@@ -825,13 +873,16 @@ class EpisodeAnalyzer:
             return entry, None
         engines = {}
         for explanation in part["explanations"]:
-            result, engine = compare_run(explanation, run)
+            result, engine = compare(explanation, run)
             entry["explanations"][explanation.identifier] = result
             if engine is not None:
                 engines[explanation.identifier] = (explanation, engine)
         if index in self.sampled.get(run.site, ()):
             entry["probed"] = True
-            self._probe(call, run, before, after, entry, engines)
+            if sampling(part):
+                self._probe_tree(call, run, before, entry, engines)
+            else:
+                self._probe(call, run, before, after, entry, engines)
         selected = part["selected"]
         if selected is None:
             supported = [
@@ -897,7 +948,38 @@ class EpisodeAnalyzer:
                     status="rejected", reason="intervention", counterexample=failed[0]
                 )
 
-    def _versions(self, call: CallRecord, trees: list, after, unexplained) -> None:
+    def _probe_tree(self, call, run, before, entry, engines) -> None:
+        """Sampling trees: move a node (on a stored plan's path, and one seeded
+        node); the edited run must follow the engine moved the same way."""
+        seed = f"{self.phase}:{self.case}:{call.index}:{run.site}:{run.ordinal}"
+        executed: dict = {}
+        plans = {
+            a: v
+            for a, v in call.plans_after.items()
+            if v and v != call.plans_before.get(a)
+        }
+        for identifier, (explanation, engine) in engines.items():
+            result = entry["explanations"][identifier]
+            records, runtime = [], []
+            for edit in tree_detours(explanation, run, engine, plans, seed):
+                if edit not in executed:
+                    executed[edit] = execute_edit(
+                        self.program, call, before, edit, self.domain
+                    )
+                record = check_tree_edit(explanation, executed[edit], edit)
+                records.append(record)
+                runtime.append((edit, executed[edit], record))
+            self.executions[(run.site, run.ordinal, identifier)] = runtime
+            result["probes"] = records
+            failed = [r for r in records if not r["passed"]]
+            if failed:
+                result.update(
+                    status="rejected", reason="intervention", counterexample=failed[0]
+                )
+
+    def _versions(
+        self, call: CallRecord, trees: list, after, unexplained, sampled=()
+    ) -> None:
         """A plan version starts when a call replaces (not merely consumes) a plan."""
         for attribute in sorted(set(call.plans_before) | set(call.plans_after)):
             old = call.plans_before.get(attribute, ())
@@ -913,6 +995,10 @@ class EpisodeAnalyzer:
                     ):
                         links.setdefault(name, entry["index"])
                         producer = entry["index"]
+            for entry, engine in sampled:
+                if on_tree_path(new, engine) is not None:
+                    links.setdefault(TREE_READOUT, entry["index"])
+                    producer = entry["index"]
             consumed = bool(new) and len(new) < len(old) and old[-len(new) :] == new
             if producer is None and consumed:
                 continue
@@ -936,6 +1022,8 @@ class EpisodeAnalyzer:
                 "chains": [],
                 "causal_status": "unresolved",
                 "unexplained_loop_in_call": unexplained,
+                # A sampling tree ran but no tree read-out reads this plan.
+                "unlinked_search_in_call": bool(sampled) and producer is None,
                 "copied_from": copied_from,
             }
             for entry, engine, functions in trees:
@@ -962,9 +1050,33 @@ class EpisodeAnalyzer:
                     chain["producer"] = entry["index"]
                     version["chains"].append(chain)
                     self.replays.extend(replays)
+            self._tree_chains(version, attribute, new, sampled, after)
             version["index"] = len(self.history)
             self.history.append(version)
             self.versions[attribute] = version
+
+    def _tree_chains(self, version, attribute, new, sampled, after) -> None:
+        """Tree read-outs are proposed on development plans only, then frozen."""
+        for entry, engine in sampled:
+            part = self.parts[entry["site"]]
+            rule = {"attribute": attribute, "readout": TREE_READOUT}
+            rules = part.setdefault("plan_rules", [])
+            if self.phase == "development" and rule not in rules:
+                if on_tree_path(new, engine) is not None:
+                    rules.append(rule)
+            explanation = next(
+                e for e in part["explanations"] if e.identifier == entry["selected"]
+            )
+            runtime = self.executions.get(
+                (entry["site"], entry["ordinal"], entry["selected"]), []
+            )
+            if rule in rules:
+                chain, replays = check_tree_chain(
+                    rule, new, engine, explanation, runtime, after
+                )
+                chain["producer"] = entry["index"]
+                version["chains"].append(chain)
+                self.replays.extend(replays)
 
     def _classify(self, call: CallRecord, before, statuses: set) -> dict:
         record: dict = {"call": call.index, "probes": []}
@@ -1136,6 +1248,8 @@ def account(episode: dict) -> dict:
     )
     program = {
         "complete": complete,
+        # What M counts: grid squares, or nodes added to sampling trees.
+        "units": sorted({r["features"].get("unit", "square") for r in supported}),
         "search_runs": len(search_runs),
         "supported_runs": len(supported),
         "planning_events": sum(
@@ -1218,6 +1332,7 @@ def summarize(episodes: list[dict]) -> dict:
     return {
         "episodes": len(rows),
         "complete": all(r["complete"] for r in rows),
+        "units": sorted({u for r in rows for u in r.get("units", ())}),
         "mean": {k: _mean(rows, k) for k in keys},
         "max": {
             k: (
@@ -1268,6 +1383,66 @@ def _bank_parts(bank_parts: dict) -> dict:
     }
 
 
+def _discover_sampling(
+    site: str, runs: list[RunRecord], limits, audit: dict, record: dict
+) -> dict | None:
+    """Explain a loop as a sampling tree (RRT) if it draws random numbers and
+    its values have tree shapes.
+
+    None when no pass drew random numbers (growing a tree from fixed offsets is
+    not sampling), or there is no tree binding or no step heading for a visible
+    aim to fit ingredients from: the loop then gets the hidden-worklist checks
+    like any other unbound loop. A loop with tree shapes and aimed steps that
+    no explanation fits (none tested, or none supported) is unknown, never
+    zero.
+    """
+    record["random_passes"] = sum(run.capture.random_passes for run in runs)
+    if not record["random_passes"]:
+        return None
+    roles = rrt_bindings(runs)
+    record["rrt_bindings"] = len(roles)
+    if not roles:
+        return None
+    found: list[tuple] = []
+    tested, untested, mostly = 0, 0, 0
+    notes: dict = {}
+    for explanation in rrt_proposals(site, roles, runs, notes):
+        if audit["tested"] >= limits.candidates:
+            audit["candidate_budget"] = True
+            break
+        audit["tested"] += 1
+        tested += 1
+        results = [compare_rrt(explanation, run)[0] for run in runs]
+        if not all(r["status"] == "supported" for r in results):
+            continue
+        # A target that is never out of reach leaves the step limit untested
+        # (as when the "target" is the new node itself): not an explanation.
+        if not any(r["features"]["truncated_steps"] for r in results):
+            untested += 1
+            continue
+        if mostly_read(explanation, results):
+            mostly += 1
+            continue
+        found.append((explanation, results))
+    survivors = fewest_read(found)
+    record.update(
+        tested=record["tested"] + tested,
+        ordinary_survivors=len(survivors),
+        rrt_step_limit_untested=untested,
+        rrt_mostly_shortened=mostly,
+        rrt_aimed_steps=notes.get("aimed", 0),
+    )
+    if not tested and not notes.get("aimed"):
+        return None
+    return {
+        "status": "search" if survivors else "no_explanation",
+        "explanations": survivors,
+        "selected": None,
+        "readouts": [],
+        "readout_candidates": [],
+    }
+
+
 def discover_policy(
     program: PolicyProgram,
     domain,
@@ -1308,6 +1483,10 @@ def discover_policy(
         record = {"runs": len(runs[site]), "bindings": len(roles), **bound, "tested": 0}
         audit["parts"][site] = record
         if not roles:
+            found = _discover_sampling(site, runs[site], limits, audit, record)
+            if found is not None:
+                parts[site] = found
+                continue
             unbound.append(site)
             parts[site] = {"status": "not_search_shaped", "explanations": []}
             continue
@@ -1331,7 +1510,7 @@ def discover_policy(
             audit["tested"] += 1
             record["tested"] += 1
             if all(
-                compare_run(explanation, run)[0]["status"] == "supported"
+                compare(explanation, run)[0]["status"] == "supported"
                 for run in runs[site]
             ):
                 survivors.append(explanation)
@@ -1393,6 +1572,8 @@ def discover_policy(
         audit["parts"][site]["readout_links"] = counts
         best = _best(counts) if counts else ""
         part["readout"] = best if best and counts[best] else ""
+        if sampling(part) and part.get("plan_rules"):
+            part["readout"] = TREE_READOUT
     frozen = {
         site: {
             "status": p["status"],

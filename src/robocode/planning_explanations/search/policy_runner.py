@@ -15,6 +15,7 @@ import builtins
 import copy
 import hashlib
 import heapq
+import json
 import random
 import sys
 import time as real_time
@@ -26,7 +27,7 @@ from itertools import compress, islice
 from operator import is_not
 from typing import Any
 
-from .selectors import locate
+from .selectors import locate, parse
 
 
 class UnsupportedProgram(ValueError):
@@ -115,18 +116,29 @@ def _hidden_value(value) -> Any:
 def hidden_state(values: dict) -> dict[str, Any]:
     """Fingerprints of what snapshots do not hold and that can hold many items:
     numeric numpy arrays of more than 64 numbers, and the containers, big arrays
-    and objects among the attributes of the policy's own objects (`self.x`)."""
+    and objects among the attributes of the policy's own objects (`self.x`),
+    including own objects held in a short list, tuple or dict (`trees[0].q`)."""
     hidden: dict[str, Any] = {}
     for name, value in values.items():
         if name.startswith("__"):
             continue
         if _big_array(value):
             hidden[name] = _hidden_value(value)
-        elif own_object(value):
-            for key, item in vars(value).items():
-                fingerprint = _hidden_value(item)
-                if fingerprint is not None:
-                    hidden[f"{name}.{key}"] = fingerprint
+            continue
+        objects = [(name, value)]
+        if type(value) in (list, tuple, dict) and len(value) <= ARRAY_WIDTH:
+            items = value.items() if type(value) is dict else enumerate(value)
+            objects = [
+                (f"{name}[{json.dumps(k)}]", v)
+                for k, v in items
+                if type(k) in (str, int)
+            ]
+        for path, item in objects:
+            if own_object(item):
+                for key, attribute in vars(item).items():
+                    fingerprint = _hidden_value(attribute)
+                    if fingerprint is not None:
+                        hidden[f"{path}.{key}"] = fingerprint
     return hidden
 
 
@@ -302,6 +314,80 @@ def _small_array(value) -> bool:
         and 1 <= getattr(value, "ndim", 0) <= 3
         and getattr(value, "size", SMALL_ARRAY + 1) <= SMALL_ARRAY
     )
+
+
+# Bigger numeric arrays are recorded only when shaped like a sampling tree's
+# storage (see `tree_array`), by the entries that changed since the last frame.
+# A tree's points have 2 to 16 numbers: positions, poses, joint configurations.
+TREE_COLUMNS = tuple(range(2, 17))
+ARRAY_NESTING = 2  # arrays inside lists, tuples and dicts, this many levels down
+ARRAY_WIDTH = 16  # containers with more items are not searched for arrays
+ARRAY_BYTES = 64 * 2**20  # per run; beyond this the run's arrays are dropped
+
+
+def tree_array(value) -> bool:
+    """A numeric numpy array of more than SMALL_ARRAY numbers that a tree can be
+    stored in: a table of points (rows of TREE_COLUMNS numbers) or a list of
+    indices (integers). Grids, images and other arrays stay opaque."""
+    if type(value).__name__ != "ndarray" or type(value).__module__ != "numpy":
+        return False
+    kind = getattr(value.dtype, "kind", "?")
+    if value.size <= SMALL_ARRAY:
+        return False
+    if value.ndim == 2:
+        return kind in ("i", "u", "f") and value.shape[1] in TREE_COLUMNS
+    return value.ndim == 1 and kind in ("i", "u")
+
+
+def tree_arrays(values: dict) -> dict[str, Any]:
+    """Tree-shaped arrays among values, by path: a variable (`a`) or an item of a
+    short list, tuple or dictionary (`ts[0]`, `tree["nodes"]`)."""
+    found: dict[str, Any] = {}
+    stack = [(name, value, 0) for name, value in values.items()]
+    while stack:
+        path, value, level = stack.pop()
+        if tree_array(value):
+            found[path] = value
+        elif (
+            level < ARRAY_NESTING
+            and type(value) in (list, tuple, dict)
+            and len(value) <= ARRAY_WIDTH
+        ):
+            items = value.items() if type(value) is dict else enumerate(value)
+            for key, item in items:
+                if type(key) in (str, int):
+                    stack.append((f"{path}[{json.dumps(key)}]", item, level + 1))
+    return found
+
+
+def _array_change(value, shadow) -> tuple | None:
+    """How `value` differs from the previous frame's copy `shadow`: None if
+    equal, ("n", shape, flat indices, new numbers) when few entries changed or
+    rows were added, else a full read-only copy ("N", array)."""
+    # Only reached with numpy arrays at hand, so numpy is already loaded.
+    import numpy as np  # pylint: disable=import-outside-toplevel
+
+    if (
+        shadow is not None
+        and shadow.dtype == value.dtype
+        and shadow.shape[1:] == value.shape[1:]
+    ):
+        rows = min(len(shadow), len(value))
+        new, old = value[:rows], shadow[:rows]
+        differs = new != old
+        if value.dtype.kind == "f":
+            differs &= ~(np.isnan(new) & np.isnan(old))  # NaN that stays NaN
+        # Row-major: the first rows' flat indices are the same in both arrays.
+        index = np.flatnonzero(differs)
+        if len(value) > rows:
+            index = np.concatenate((index, np.arange(new.size, value.size)))
+        if not len(index) and value.shape == shadow.shape:
+            return None
+        if 2 * len(index) <= value.size:
+            return ("n", value.shape, index, value.reshape(-1)[index])
+    full = value.copy()
+    full.flags.writeable = False
+    return ("N", full)
 
 
 def _same_items(left: tuple, right: tuple) -> bool:
@@ -523,9 +609,16 @@ class RunCapture:
         # Per pass that drew random numbers (as the innermost running part): the
         # hidden values (numpy arrays, the policy's own objects) that changed.
         self.random_changes: list[frozenset[str]] = []
+        # Passes that drew random numbers at all.
+        self.random_passes = 0
         # Unrecordable containers with containers inside: their last skeleton.
         # They count as omitted only once their skeleton changes in the run.
         self._skeletons: dict[str, Any] = {}
+        # Tree-shaped numpy arrays by path, as of the previous frame (copies),
+        # the bytes their changes took, and whether the run outgrew ARRAY_BYTES.
+        self._arrays: dict[str, Any] = {}
+        self.array_bytes = 0
+        self.arrays_dropped = False
 
     def record(self, kind: str, values: dict) -> None:
         """Encode current values against the previous frame of this run."""
@@ -544,6 +637,7 @@ class RunCapture:
         seen = set()
         members: dict[str, tuple[int, bool, bool, bool]] = {}
         sizes: dict[str, tuple[bool, int]] = {}
+        unrecorded: dict[str, Any] = {}
         for name, value in values.items():
             if name.startswith("__"):
                 continue
@@ -561,8 +655,11 @@ class RunCapture:
                     recorded = self._encode(name, converted, encoded)
             if recorded:
                 seen.add(name)
-            elif holds_mutable(value) and not self._follow(name, value, members, sizes):
+                continue
+            unrecorded[name] = value
+            if holds_mutable(value) and not self._follow(name, value, members, sizes):
                 self._compare_skeleton(name, value, sizes)
+        self._record_arrays(unrecorded, encoded)
         self._settle(values, members, sizes)
         for name in list(previous):
             if name not in seen:
@@ -580,6 +677,36 @@ class RunCapture:
             frozenset(name for name, ident in ids.items() if old_ids.get(name) != ident)
         )
         self._ids = ids
+
+    def _record_arrays(self, unrecorded: dict, encoded: dict) -> None:
+        """Record tree-shaped numpy arrays by their changes (tags N and n).
+
+        They are kept out of ordinary frames, so every other reader sees the
+        same frames as before; `frames(arrays=True)` adds them by path.
+        """
+        if self.arrays_dropped:
+            return
+        found = tree_arrays(unrecorded) if unrecorded else {}
+        shadows = self._arrays
+        for path, value in found.items():
+            item = _array_change(value, shadows.get(path))
+            if item is None:
+                continue
+            # A variable that held a plain value before holds an array now.
+            self._previous.pop(path, None)
+            self._raw.pop(path, None)
+            encoded[path] = item
+            self.array_bytes += item[1].nbytes if item[0] == "N" else item[3].nbytes
+            shadows[path] = value.copy()
+        for path in [p for p in shadows if p not in found]:
+            del shadows[path]
+            encoded.setdefault(path, ("X",))
+        if self.array_bytes > ARRAY_BYTES:
+            # Too big to keep: the run's arrays read as absent from here on.
+            self.arrays_dropped = True
+            for path in shadows:
+                encoded[path] = ("X",)
+            shadows.clear()
 
     def _follow(self, name: str, value, members: dict, sizes: dict) -> bool:
         """Follow an unrecordable flat container by item identity.
@@ -816,16 +943,30 @@ class RunCapture:
                 del old[key]
         return True
 
-    def frames(self) -> Iterator[tuple[str, dict]]:
+    def frames(self, arrays: bool = False) -> Iterator[tuple[str, dict]]:
         """Reconstruct each frame's values.
 
-        The yielded dict is reused: copy to keep.
+        The yielded dict is reused: copy to keep. With `arrays`, tree-shaped
+        numpy arrays are included too, by path (`a`, `ts[0]`), as arrays that
+        later frames update in place.
         """
         working: dict[str, Any] = {}
         for kind, encoded in self.records:
             for name, item in encoded.items():
                 tag = item[0]
-                if tag == "V":
+                if tag in ("N", "n") and not arrays:
+                    working.pop(name, None)
+                elif tag == "N":
+                    working[name] = item[1].copy()
+                elif tag == "n":
+                    current = working[name]
+                    if current.shape != item[1]:
+                        grown = current.__class__(item[1], current.dtype)
+                        rows = min(len(current), item[1][0])
+                        grown[:rows] = current[:rows]
+                        current = working[name] = grown
+                    current.reshape(-1)[item[2]] = item[3]
+                elif tag == "V":
                     working[name] = item[1]
                 elif tag == "L":
                     working[name] = list(item[1])
@@ -867,6 +1008,7 @@ class RunCapture:
         self._members = {}
         self._sizes = {}
         self._skeletons = {}
+        self._arrays = {}
 
     def release(self) -> None:
         """Drop everything, frames included, once a call's analysis is done."""
@@ -982,6 +1124,7 @@ class Recorder:
             if len(session.generators) != known:
                 # New generators join the baseline; finding one is not a draw.
                 session.random_state = self.random.state(session.generators)
+        run.capture.random_passes += run.drew
         if not run.drew and run.site not in self.random.sites:
             run.hidden = None
             return
@@ -1114,6 +1257,26 @@ class Recorder:
 
 def apply_edit(values: dict, edit: SearchEdit) -> None:
     """Mutate the live container so aliases keep Python semantics."""
+    if edit.operation == "move_node":
+        # A sampling tree's node, in a list of points or a numpy table, which
+        # may sit inside a tuple (`trees[0][0]`); it is changed in place.
+        name, keys = parse(edit.selector)
+        target = values[edit.selector] if edit.selector in values else values[name]
+        for key in () if edit.selector in values else keys:
+            if type(target) not in (list, tuple, dict):
+                raise ValueError("Node paths enter lists, tuples and dicts only")
+            target = target[key]
+        if edit.cell is None or edit.entry is None:
+            raise ValueError("A node edit names a node and its new point")
+        (index,) = edit.cell
+        item = target[index]
+        if type(target).__name__ == "ndarray":
+            target[index] = edit.entry
+        elif type(target) is list:
+            target[index] = list(edit.entry) if type(item) is list else edit.entry
+        else:
+            raise ValueError("Node edits need a live list or array")
+        return
     container, key = locate(values, edit.selector)
     target = container[key]
     if edit.operation == "raise":
@@ -1399,22 +1562,42 @@ def _root(value) -> str | None:
     return value.id if isinstance(value, ast.Name) else None
 
 
-def _resets(statement, stored: set) -> set[str]:
-    """Variables a simple statement surely rebinds to a value of this iteration.
-
-    Rebinding to `x`, `x.a` or `x[k]` where x is not assigned in the loop is an
-    alias of outside state (`q = self.queue`), so it does not count.
-    """
+def _bindings(statement) -> list[tuple]:
+    """(target, value) pairs of a simple assignment. Unpacking an equally long
+    tuple or list (`a, b = x[0], x[1]`) pairs each name with its own value."""
     if isinstance(statement, ast.Assign):
         value, targets = statement.value, statement.targets
     elif isinstance(statement, ast.AnnAssign) and statement.value is not None:
         value, targets = statement.value, [statement.target]
     else:
-        return set()
-    root = _root(value)
-    if root is not None and root not in stored:
-        return set()
-    return {n for t in targets for n in _rebound(t)}
+        return []
+    pairs: list[tuple] = []
+    for target in targets:
+        if (
+            isinstance(target, (ast.Tuple, ast.List))
+            and isinstance(value, (ast.Tuple, ast.List))
+            and len(target.elts) == len(value.elts)
+            and not any(isinstance(e, ast.Starred) for e in (*target.elts, *value.elts))
+        ):
+            pairs.extend(zip(target.elts, value.elts))
+        else:
+            pairs.append((target, value))
+    return pairs
+
+
+def _resets(statement, stored: set) -> set[str]:
+    """Variables a simple statement surely rebinds to a value of this iteration.
+
+    Rebinding to `x`, `x.a` or `x[k]` where x is not assigned in the loop is an
+    alias of outside state (`q = self.queue`, `a, b = trees[0], trees[1]`), so
+    it does not count.
+    """
+    found = set()
+    for target, value in _bindings(statement):
+        root = _root(value)
+        if root is None or root in stored:
+            found.update(_rebound(target))
+    return found
 
 
 def _late_reads(block: list, assigned: set, stored: set, found: tuple) -> None:
@@ -1508,14 +1691,13 @@ def fresh_names(loop: ast.For | ast.While) -> list[str]:
     }
     seen = _mentioned(loop.test) if isinstance(loop, ast.While) else set()
     for statement in loop.body:
-        value, targets = None, []
-        if isinstance(statement, ast.Assign):
-            value, targets = statement.value, statement.targets
-        elif isinstance(statement, ast.AnnAssign) and statement.value is not None:
-            value, targets = statement.value, [statement.target]
-        if isinstance(value, _NEW_VALUES):
-            used = seen | _mentioned(value)
-            fresh.update(n for t in targets for n in _rebound(t) if n not in used)
+        pairs = _bindings(statement)
+        # Everything the right-hand side reads, all of it before any name is
+        # rebound (`x, y = y + 1, x + 1` reads the old x).
+        used = seen.union(*(_mentioned(value) for _, value in pairs))
+        for target, value in pairs:
+            if isinstance(value, _NEW_VALUES):
+                fresh.update(n for n in _rebound(target) if n not in used)
         seen |= _mentioned(statement)
     return sorted(fresh | iteration_local(loop))
 
@@ -1885,17 +2067,18 @@ class PolicyProgram:
 
 
 def plan_attributes(policy) -> dict[str, tuple]:
-    """Instance attributes holding a list of 2D points (empty lists included)."""
+    """Instance attributes holding a list of 2-D points or of (x, y, angle)
+    poses, all of one size (empty lists included)."""
     found = {}
     for name, value in vars(policy).items():
         if type(value) not in (list, tuple):
             continue
-        points = []
+        points: list[tuple] = []
         for item in value:
             try:
-                if len(item) != 2:
+                if len(item) not in (2, 3) or (points and len(item) != len(points[0])):
                     break
-                points.append((float(item[0]), float(item[1])))
+                points.append(tuple(float(v) for v in item))
             except (TypeError, ValueError):
                 break
         else:

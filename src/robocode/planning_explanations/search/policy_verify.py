@@ -764,15 +764,24 @@ def link_plan(points: tuple, parents: dict, readout) -> bool:
     return all(parents.get(b) == a for a, b in zip(cells[:mapped], cells[1:mapped]))
 
 
-def _rotated(original, points: list[tuple[float, float]]):
+def _turned(point: tuple, rx: float, ry: float) -> tuple:
+    """A waypoint rotated 90 degrees about the robot; a pose's angle turns too."""
+    x, y = point[0], point[1]
+    turned = (rx - (y - ry), ry + (x - rx))
+    if len(point) == 3:
+        turned += ((point[2] + math.pi / 2 + math.pi) % (2 * math.pi) - math.pi,)
+    return turned
+
+
+def _rotated(original, points: list[tuple]):
     """Replace contents keeping the container and element types."""
 
-    def like(item: Any, point: tuple[float, float]) -> Any:
+    def like(item: Any, point: tuple) -> Any:
         if type(item) is list:
-            return [point[0], point[1]]
+            return list(point)
         if hasattr(item, "dtype"):
             return np.array(point, dtype=item.dtype)
-        return (point[0], point[1])
+        return tuple(point)
 
     values = [like(item, point) for item, point in zip(original, points)]
     if type(original) is list:
@@ -798,7 +807,7 @@ def follow_probe(
         record.update(passed=False, reason="no_planar_command")
         return record
     rx, ry = domain.robot_xy(state)
-    rotated = [(rx - (y - ry), ry + (x - rx)) for x, y in points]
+    rotated = [_turned(p, rx, ry) for p in points]
     clone = copy.deepcopy(policy)
     value = getattr(clone, attribute)
     replaced = _rotated(value, rotated)

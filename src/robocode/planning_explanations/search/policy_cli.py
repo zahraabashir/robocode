@@ -61,6 +61,13 @@ def policy_limits(args: argparse.Namespace) -> PolicyLimits:
     )
 
 
+def _with_unit(text: str | None, units) -> str | None:
+    """Per-decision counts name their unit once a sampling tree is counted."""
+    if text is None or not units or list(units) == ["square"]:
+        return text
+    return f"{text} ({' + '.join(f'{u}s' for u in units)})"
+
+
 def _bounded(row: dict, key: str, mean: bool = True, partial: bool = False):
     """A summary value, or "≥" its lower bound when the value is withheld."""
     value = row.get(f"mean_{key}" if mean else key)
@@ -116,11 +123,14 @@ def run_policy_suite(args: argparse.Namespace) -> int:
             summary.get("mean_prev_planning_score"),
             summary.get("lower_bound_prev_planning_score"),
         )
+        effort = _with_unit(
+            spread_text(summary.get("squares_per_decision"), extremes=False),
+            summary.get("units"),
+        )
         print(
             f'{name}: {finding_text(summary["finding"])}; '
             f"planning rate={rate}, "
-            "squares per searching decision (median; mean)="
-            f'{spread_text(summary.get("squares_per_decision"), extremes=False)}, '
+            f"squares per searching decision (median; mean)={effort}, "
             f"prev_planning_score={score}, "
             "followed-plan share="
             f'{summary.get("mean_followed_plan_share")}'
@@ -156,6 +166,9 @@ def write_summaries(output_dir: Path, summaries: list[dict]) -> None:
         "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for row in summaries:
+        share = share_range(
+            row.get("mean_followed_plan_share"), row.get("mean_followed_plan_share_max")
+        )
         cells = [
             f'[{row["fixture"]}]({row["fixture"]}/report.html)',
             row.get("fixture_ground_truth"),
@@ -165,14 +178,11 @@ def write_summaries(output_dir: Path, summaries: list[dict]) -> None:
                 row.get("mean_planning_rate"), row.get("lower_bound_planning_rate")
             ),
             row.get("mean_stuck_searches"),
-            spread_text(row.get("squares_per_decision")),
+            _with_unit(spread_text(row.get("squares_per_decision")), row.get("units")),
             spread_text(row.get("floor_per_decision"), 2, False),
             searches_text(row.get("searches_per_decision")),
             _bounded(row, "prev_planning_score"),
-            share_range(
-                row.get("mean_followed_plan_share"),
-                row.get("mean_followed_plan_share_max"),
-            ),
+            share,
         ]
         rows.append(
             "| " + " | ".join("—" if c is None else str(c) for c in cells) + " |"
