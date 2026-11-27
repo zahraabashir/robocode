@@ -159,3 +159,53 @@ class GeneratedApproach:
     space = Box(-1.0, 1.0, (2,), dtype=np.float32)
     approach = load_generated_approach(tmp_path / "approach.py", space, space, {})
     assert approach.answer == 42
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="needs a macOS host compiler")
+def test_helper_built_relative_to_cwd_lands_in_sandbox(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Like the Virtual Tools neutral runs: the policy builds ``./_physics.so`` in
+    the working directory on its first action. Scoring started elsewhere still
+    builds and loads it inside the sandbox."""
+    if subprocess.run(["which", "g++"], capture_output=True, check=False).returncode:
+        pytest.skip("no g++ on this host")
+    sandbox = tmp_path / "sandbox"
+    _write(sandbox / "_physics.so", _ELF)  # left behind by the Linux container
+    (sandbox / "approach.py").write_text(
+        """
+import ctypes, os, subprocess
+
+SOURCE = 'extern "C" int answer() { return 42; }\\n'
+
+
+class GeneratedApproach:
+    def __init__(self, action_space, observation_space, primitives):
+        self.lib = None
+
+    def reset(self, state, info):
+        pass
+
+    def get_action(self, state):
+        if self.lib is None:
+            if not os.path.exists("_physics.so"):
+                with open("_physics.cpp", "w") as f:
+                    f.write(SOURCE)
+                subprocess.run(
+                    ["g++", "-shared", "-fPIC", "_physics.cpp", "-o", "_physics.so"],
+                    check=True,
+                )
+            self.lib = ctypes.CDLL("./_physics.so")
+        return self.lib.answer()
+""",
+        encoding="utf-8",
+    )
+    launch = tmp_path / "launch"
+    launch.mkdir()
+    monkeypatch.chdir(launch)
+    space = Box(-1.0, 1.0, (2,), dtype=np.float32)
+    approach = load_generated_approach(sandbox / "approach.py", space, space, {})
+    assert approach.get_action(None) == 42
+    assert native_binary_format(sandbox / "_physics.so") == "mach-o"
+    assert list_set_aside_native_binaries(sandbox) == ["_physics.so"]
+    assert not list(launch.iterdir())
