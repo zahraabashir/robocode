@@ -1,6 +1,7 @@
 """An approach that uses an LLM coding agent to generate approach code."""
 
 import logging
+from pathlib import Path
 
 from robocode.approaches.agentic_base import GeneratedProgramApproach
 
@@ -17,12 +18,24 @@ class AgenticApproach(GeneratedProgramApproach):
     """
 
     def train(self) -> None:
+        """Develop (or reuse) a policy, then load it for immediate evaluation."""
+        self.load_policy(self.develop())
+
+    def load_policy(self, path: Path) -> None:
+        """Load the frozen artifact without starting an agent or a container."""
+        self._load_generated(path)
+
+    def develop(self) -> Path:
+        """Finish synthesis and return its artifact without executing it on the host.
+
+        Keeping loading separate lets a Mac finish Docker development without
+        compiling or initializing a policy that will be scored on another host.
+        """
         if self._load_dir is not None:
             approach_file = self._load_dir / "sandbox" / "approach.py"
             if not approach_file.exists():
                 raise FileNotFoundError(f"No approach file at {approach_file}")
-            self._load_generated(approach_file)
-            return
+            return approach_file
 
         sandbox_dir = self._output_dir / "sandbox"
         sandbox_dir.mkdir(parents=True, exist_ok=True)
@@ -43,9 +56,8 @@ class AgenticApproach(GeneratedProgramApproach):
             if result.error:
                 logger.info(
                     "Agent stopped early (%s) but committed an approach; "
-                    "evaluating it.",
+                    "keeping it for evaluation.",
                     result.error,
                 )
-            self._load_generated(result.output_file)
-        else:
-            raise RuntimeError(f"Agent failed to generate an approach: {result.error}")
+            return result.output_file
+        raise RuntimeError(f"Agent failed to generate an approach: {result.error}")
