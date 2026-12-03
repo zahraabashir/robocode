@@ -13,6 +13,8 @@
 #   PYTHON    host interpreter (default .venv/bin/python)
 #   EVAL_SEED experimenter-only suite seed (default 792075)
 #   NUM_EVAL_TASKS  evaluation episodes saved in the checkpoint (default 100)
+#   EXTRA     more Hydra overrides for every run (default none), e.g.
+#             EXTRA=environment.hold_out_from_synthesis=true
 #   DRY_RUN=1 print the commands without running anything
 #
 # Jobs are queued seed by seed, so all versions of a seed run side by side and
@@ -34,6 +36,7 @@ DRY_RUN=${DRY_RUN:-0}
 PYTHON=${PYTHON:-.venv/bin/python}
 EVAL_SEED=${EVAL_SEED:-792075}
 NUM_EVAL_TASKS=${NUM_EVAL_TASKS:-100}
+EXTRA=${EXTRA:-}
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 case $MODE in
@@ -57,7 +60,7 @@ run_one() {
         approach.container_backend=docker approach.blackbox=true
         approach.blackbox_strict=true approach.prompt_style=neutral
         approach.max_budget_usd=20.0 max_steps=1000 "num_eval_tasks=$NUM_EVAL_TASKS"
-        "eval_seed=$EVAL_SEED" eval_timeout=600 "replicate_seed=$seed" $extra
+        "eval_seed=$EVAL_SEED" eval_timeout=600 "replicate_seed=$seed" $extra $EXTRA
         "hydra.run.dir=$dir")
     if [ -f "$dir/results.json" ]; then
         echo "$(date '+%m-%d %H:%M') skip  $name seed $seed (done)"
@@ -99,7 +102,7 @@ run_one() {
     fi
 }
 export -f run_one
-export ENV OUT DRY_RUN MODE PYTHON EVAL_SEED NUM_EVAL_TASKS
+export ENV OUT DRY_RUN MODE PYTHON EVAL_SEED NUM_EVAL_TASKS EXTRA
 
 for seed in $SEEDS; do
     for name in $VERSIONS; do

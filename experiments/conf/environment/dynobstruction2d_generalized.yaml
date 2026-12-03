@@ -6,3 +6,6 @@ count_kwarg: num_obstructions
 count_object_prefix: obstruction
 design_counts: [0, 1, 2]
 eval_counts: [0, 1, 2, 3]
+# true: while the agent develops, refuse every object count outside design_counts
+# (strict black box only; see VariableCountEnv.restrict_to_synthesis)
+hold_out_from_synthesis: false

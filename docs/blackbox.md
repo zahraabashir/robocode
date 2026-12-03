@@ -97,6 +97,48 @@ metadata, and state rendering. The server independently rejects `get_state`,
 primitive calls. `render_state` is allowed; `render_policy` is a container-side
 rollout followed by rendering, not a remote policy-execution command.
 
+### Holding out object counts during development
+
+By default a variable-count env lets the agent pin any count
+(`reset(options={"object_count": k})`), including the held-out evaluation counts, so
+the count split alone does not keep larger instances from the agent. Set
+`environment.hold_out_from_synthesis=true` (strict black box only; the run refuses to
+start otherwise) to allow only `design_counts` while the agent develops:
+
+```bash
+python experiments/run_experiment.py ... \
+  approach.blackbox=true approach.blackbox_strict=true \
+  environment=clutteredretrieval2d_generalized environment.hold_out_from_synthesis=true
+```
+
+The env server calls `restrict_to_synthesis` on every env it builds for the agent, and
+each count-based env then refuses every other count, whether asked for by count, by an
+initial state or through `render_state`/`render_policy`, with the same message for
+every refused count (so probing does not reveal the evaluation counts). The evaluation
+env is never restricted. Allowing only the design counts also closes sizes between or
+beyond the evaluation counts. Refused requests appear under `failed` in
+`env_server_usage.json`, and for count-based envs its `sizes` entry logs every count
+built (read from the env's own backend cache, so it does not rely on the check),
+every count handed out by a reset, and the size each refused request asked for.
+Virtual Tools has its own level hold-out and already defaults to it. Tests:
+`tests/environments/test_synthesis_hold_out.py`.
+
+To audit finished runs, `python experiments/holdout_audit.py <run folders>` passes a
+switched-on run only if its log shows practice counts alone built and handed out, and
+cross-checks the sizes the agent asked for in its commands and tool calls (the trace
+scan used to measure held-out peeking in earlier runs) against the logged refusals.
+Add `EXTRA=environment.hold_out_from_synthesis=true` to `experiments/pareto_queue.sh`
+to run a queue with the hold-out on.
+
+To check the whole setup end to end, `python experiments/holdout_probe.py` runs the
+real strict development pipeline (env server, strict image, firewall, render MCP
+server) with the agent replaced by a script, `experiments/holdout_probe_agent.py`, so
+no model is called. The script tries every route to another size: pinned and unusual
+counts, hand-made larger states, `render_state`/`render_policy`, the MCP tools,
+commands the client hides, importing or installing env code, the network and other
+host ports, and the files on disk. The harness prints PASS or FAIL per check (exit 1 on
+any FAIL). Rerun it after changing the image, the env server or an environment.
+
 `make_primitives()` rebuilds the same `primitives` dict the eval harness passes
 to `GeneratedApproach`: env-dependent primitives (currently just
 `check_action_collision`) proxy to the host over the wire, while generic ones

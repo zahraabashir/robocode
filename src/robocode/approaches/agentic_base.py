@@ -14,6 +14,7 @@ class that does both) is deliberate, so the generalized baseline cannot be broke
 by changes to the per-instance path.
 """
 
+import json
 import logging
 import sys
 from collections.abc import Callable
@@ -59,6 +60,13 @@ NEUTRAL_MIN_EVAL_TIMEOUT_S = 600.0
 
 _ObsType = TypeVar("_ObsType")
 _ActType = TypeVar("_ActType")
+
+
+def _holds_out_from_synthesis(env_cfg: str | None) -> bool:
+    """Whether the env config asks to keep held-out instances from the agent."""
+    if env_cfg is None:
+        return False
+    return bool(json.loads(env_cfg).get("hold_out_from_synthesis", False))
 
 
 class GeneratedProgramApproach(BaseApproach[_ObsType, _ActType]):
@@ -166,6 +174,16 @@ class GeneratedProgramApproach(BaseApproach[_ObsType, _ActType]):
                     "blackbox_strict on apptainer does not expose host-side model "
                     "servers; use container_backend=docker"
                 )
+        # Held-out instances can be kept from the agent only where every instance it
+        # reaches comes from the host env server, i.e. strict black box. Elsewhere it
+        # can build the env from source, or reach the server's env object (getattr/call)
+        # and lift the check, so a run would claim a hold-out it did not have.
+        if _holds_out_from_synthesis(env_cfg) and not blackbox_strict:
+            raise ValueError(
+                "hold_out_from_synthesis is enforced only in strict black box; set "
+                "blackbox=true blackbox_strict=true, or set the environment's "
+                "hold_out_from_synthesis=false"
+            )
         if prompt_style not in PROMPT_STYLES:
             raise ValueError(
                 f"prompt_style must be one of {PROMPT_STYLES}, got {prompt_style!r}"

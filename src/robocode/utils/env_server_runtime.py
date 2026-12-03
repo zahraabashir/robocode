@@ -172,6 +172,14 @@ class _UsageCounts:
     arrive, and when the server receives SIGTERM at the end of the run (see
     ``main``), so the final file holds every request. A request is counted
     before its reply is sent.
+
+    For a variable-count env the file also holds ``sizes``: ``built``, every object
+    count any served env built a backend for (read from the env's own cache, so it
+    does not rely on the hold-out check); ``served``, the count of each successful
+    agent reset; and ``refused``, the size each failed reset or render_state asked
+    for (``"state"`` when it sent a state instead of a count). With
+    ``hold_out_from_synthesis`` on, ``built`` and ``served`` must hold design
+    counts only.
     """
 
     def __init__(self, path: Path | None) -> None:
@@ -181,6 +189,10 @@ class _UsageCounts:
         self._failed: Counter[str] = Counter()
         self._connections = 0
         self._last_write = float("-inf")
+        self._sizes_seen = False
+        self._built: set[int] = set()
+        self._served: Counter[int] = Counter()
+        self._refused: Counter[str] = Counter()
 
     def add_connection(self) -> None:
         """Count a new client connection and write the totals."""
@@ -194,6 +206,21 @@ class _UsageCounts:
             (self._ok if ok else self._failed)[cmd] += 1
             if time.monotonic() - self._last_write >= _USAGE_WRITE_INTERVAL_S:
                 self._write()
+
+    def add_sizes(self, env: Any, request: dict[str, Any] | None, ok: bool) -> None:
+        """Record the sizes behind one request (or the connection's first reset)."""
+        if not isinstance(env, VariableCountEnv):
+            return
+        with self._lock:
+            self._sizes_seen = True
+            self._built.update(env.built_counts)
+            if request is None:
+                return
+            if ok and request.get("cmd") == "reset":
+                self._served[int(env.current_count)] += 1
+            asked = _asked_size(request)
+            if not ok and asked is not None:
+                self._refused[asked] += 1
 
     def flush(self) -> None:
         """Write the current totals."""
@@ -209,12 +236,36 @@ class _UsageCounts:
             "ok": dict(self._ok),
             "failed": dict(self._failed),
         }
+        if self._sizes_seen:
+            data["sizes"] = {
+                "built": sorted(self._built),
+                "served": {str(k): n for k, n in sorted(self._served.items())},
+                "refused": dict(self._refused),
+            }
         tmp = self._path.with_name(self._path.name + ".tmp")
         try:
             tmp.write_text(json.dumps(data, sort_keys=True), encoding="utf-8")
             os.replace(tmp, self._path)
         except OSError:
             logger.warning("Could not write %s", self._path, exc_info=True)
+
+
+def _asked_size(request: dict[str, Any]) -> str | None:
+    """The size a reset or render_state request asked for, as a log key."""
+    cmd = request.get("cmd")
+    if cmd == "reset":
+        options = request.get("options")
+        if isinstance(options, dict):
+            if "object_count" in options:
+                return str(options["object_count"])
+            if "init_state" in options:
+                return "state"
+    elif cmd == "render_state":
+        if request.get("state") is not None:
+            return "state"
+        if request.get("object_count") is not None:
+            return str(request["object_count"])
+    return None
 
 
 class _HandleRegistry:
@@ -389,6 +440,7 @@ class _EnvRequestHandler(socketserver.StreamRequestHandler):
             # Reset once so get_state/set_state/render work before the client
             # issues its own reset (mirrors the MCP server's env setup).
             env.reset(seed=0)
+        self.server.usage.add_sizes(env, None, ok=True)
         # Per-connection handle table backing the remote-object proxy (used only
         # by the devectorize/vectorize/getattr/call commands).
         registry = _HandleRegistry()
@@ -433,9 +485,11 @@ class _EnvRequestHandler(socketserver.StreamRequestHandler):
                         "Request %s failed:\n%s", request, traceback.format_exc()
                     )
                     payload = {"error": f"{type(exc).__name__}: {exc}"}
+                    self.server.usage.add_sizes(env, request, ok=False)
                     self.server.usage.add_request(str(request.get("cmd")), ok=False)
                 else:
                     _log_agent_op(request, payload, telemetry_state)
+                    self.server.usage.add_sizes(env, request, ok=True)
                     self.server.usage.add_request(str(request["cmd"]), ok=True)
                     requests[str(request["cmd"])] += 1
                 self.wfile.write(json.dumps(payload).encode("utf-8") + b"\n")

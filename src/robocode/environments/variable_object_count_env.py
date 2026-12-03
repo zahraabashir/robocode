@@ -78,7 +78,13 @@ class VariableObjectCountEnv(VariableCountEnv[ObjectCentricState, NDArray[Any]])
         bilevel_env_name: str | None = None,
         base_steps: int = 300,
         steps_per_object: int = 150,
+        hold_out_from_synthesis: bool = False,
     ) -> None:
+        """``hold_out_from_synthesis`` (default off) keeps the agent to
+        ``design_counts`` while it develops: once the env server calls
+        :meth:`restrict_to_synthesis`, every other count is refused, whether asked for
+        by count, by an initial state or through rendering.
+        """
         # Lock the GL backend before building any backend env so rendering works;
         # driving the kinder classes directly needs no gym registry.
         configure_gl_backend()
@@ -96,6 +102,7 @@ class VariableObjectCountEnv(VariableCountEnv[ObjectCentricState, NDArray[Any]])
         # scored as failed merely for running out of steps before it could finish.
         self._base_steps = base_steps
         self._steps_per_object = steps_per_object
+        self._hold_out_from_synthesis = bool(hold_out_from_synthesis)
         self._design_counts = [int(c) for c in design_counts]
         self._eval_counts = [int(c) for c in eval_counts]
         if not self._design_counts:
@@ -183,7 +190,14 @@ class VariableObjectCountEnv(VariableCountEnv[ObjectCentricState, NDArray[Any]])
         return not uses_mujoco(self._env_cls)
 
     def _backend_for(self, count: int) -> ConstantObjectKinDEREnv:
-        """Return (building + caching on first use) the backend for a given count."""
+        """Return (building + caching on first use) the backend for a given count.
+
+        Every way of reaching an instance (a pinned or seeded reset, an initial state,
+        set_state, rendering) goes through here, so the development-count check sits
+        here, before the cache: a restricted env may already hold backends for other
+        counts built before it was restricted.
+        """
+        self._check_synthesis_count(count)
         backend = self._backends.get(count)
         if backend is None:
             kwargs = {
@@ -226,7 +240,12 @@ class VariableObjectCountEnv(VariableCountEnv[ObjectCentricState, NDArray[Any]])
 
     def _infer_count(self, state: ObjectCentricState) -> int:
         prefixed = self._count_prefixed(state)
-        for count in self._configured_counts:
+        # A restricted env may build design-count backends only, so it infers from
+        # those; a state of any other size is refused by the caller's _backend_for.
+        candidates = (
+            self._design_counts if self._synthesis_only else self._configured_counts
+        )
+        for count in candidates:
             if prefixed in self._prefixed_count_to_kwarg:
                 break
             if count not in self._prefixed_count_to_kwarg.values():
@@ -234,6 +253,15 @@ class VariableObjectCountEnv(VariableCountEnv[ObjectCentricState, NDArray[Any]])
         try:
             return self._prefixed_count_to_kwarg[prefixed]
         except KeyError as exc:
+            if self._synthesis_only:
+                # Same wording as every other refused size, and no list of the
+                # prefixed counts known so far, which could include held-out ones.
+                raise ValueError(
+                    f"a state with {prefixed} object(s) named "
+                    f"{self._count_object_prefix!r}... is not available during "
+                    f"development; the development counts are "
+                    f"{sorted(self._design_counts)}"
+                ) from exc
             raise ValueError(
                 f"Cannot infer object count: {prefixed} object(s) with prefix "
                 f"{self._count_object_prefix!r} match no configured count "

@@ -84,7 +84,10 @@ class PR2BlockedVariableCountEnv(VariableCountEnv[ObjectCentricState, NDArray[An
         grasp_radius: float = 0.08,
         base_steps: int = 320,
         steps_per_object: int = 20,
+        hold_out_from_synthesis: bool = False,
     ) -> None:
+        # Off by default; see VariableCountEnv.restrict_to_synthesis.
+        self._hold_out_from_synthesis = bool(hold_out_from_synthesis)
         self._design_counts = [int(c) for c in design_counts]
         self._eval_counts = [int(c) for c in eval_counts]
         if not self._design_counts:
@@ -126,6 +129,8 @@ class PR2BlockedVariableCountEnv(VariableCountEnv[ObjectCentricState, NDArray[An
         its own: loading the PR2 dominates a reset, and evaluation interleaves counts
         episode by episode.
         """
+        # Every reset, set_state and render reaches an instance through here.
+        self._check_synthesis_count(count)
         backend = self._backends.get(count)
         if backend is None:
             if count < 0:

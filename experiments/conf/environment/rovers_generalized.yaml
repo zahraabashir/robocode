@@ -13,3 +13,6 @@
 _target_: robocode.environments.rovers_variable_count_env.RoversVariableCountEnv
 design_counts: [1, 2, 3]
 eval_counts: [1, 2, 3, 4]
+# true: while the agent develops, refuse every object count outside design_counts
+# (strict black box only; see VariableCountEnv.restrict_to_synthesis)
+hold_out_from_synthesis: false
