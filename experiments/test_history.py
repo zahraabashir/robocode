@@ -48,7 +48,7 @@ import sys
 import tempfile
 import time
 from collections import Counter, defaultdict
-from collections.abc import Sequence
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
@@ -448,7 +448,7 @@ def _json_episode(item, count=None, raw: str | None = None) -> dict | None:
     return None
 
 
-def _walk(value, count=None):
+def _walk(value: Any, count: Any = None) -> Iterator[dict]:
     """Every result record anywhere inside a JSON document."""
     episode = _json_episode(value, count)
     if episode:
@@ -704,7 +704,7 @@ def extract(args: argparse.Namespace) -> None:
         cell = row["by_count"][str(episode["count"])]
         cell[0] += episode["solved"]
         cell[1] += 1
-    kinds = defaultdict(Counter)
+    kinds: defaultdict[Any, Counter] = defaultdict(Counter)
     for test in tests:
         if test["kind"]:
             kinds[test["version"]][test["kind"]] += 1
@@ -855,7 +855,7 @@ def replay_one(args: argparse.Namespace) -> None:
     class Loaded(BaseApproach):  # pylint: disable=too-few-public-methods
         """The harness's view of a generated policy: reset, step, update."""
 
-        def __init__(self):  # pylint: disable=super-init-not-called
+        def __init__(self) -> None:  # pylint: disable=super-init-not-called
             self._last_state = None
 
         def reset(self, state, info):
@@ -1671,11 +1671,14 @@ def plot(args: argparse.Namespace) -> None:
                 label=f"agent's own tests, {regime} (size = episodes)",
             )
     unknown = [
-        (v, *_rate(believed[v]["by_count"], lambda c: c in ("None", "null")))
+        (v, rate, total)
         for v in xs
         if v in believed
+        for rate, total in [
+            _rate(believed[v]["by_count"], lambda c: c in ("None", "null"))
+        ]
+        if rate is not None
     ]
-    unknown = [p for p in unknown if p[1] is not None]
     if unknown:
         ax.scatter(
             [p[0] for p in unknown],
@@ -1968,10 +1971,11 @@ def plot_seen(plt, out: Path, history: list[dict], label: str) -> Path | None:
     episodes = json.loads(path.read_text())
     xs = [v["index"] for v in history]
     fig, axes = plt.subplots(2, 1, figsize=(11, 7), sharex=True)
-    for ax, keep, ylabel in (
+    panels: list[tuple[Any, Callable[[dict], bool], str]] = [
         (axes[0], lambda e: True, "Results first seen\n(all)"),
         (axes[1], lambda e: not e["solved"], "Results first seen\n(failures only)"),
-    ):
+    ]
+    for ax, keep, ylabel in panels:
         bottom = [0] * len(xs)
         for age, name, color in AGES:
             heights = [

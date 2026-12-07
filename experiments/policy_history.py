@@ -64,7 +64,7 @@ CATEGORIES = (
     ("unresolved_loop", "Ran an unknown loop"),
     ("neither", "Reactive (no search, no plan)"),
 )
-FINDINGS = {
+FINDINGS: dict[str | None, str] = {
     "search_supported": "explained",
     "unreadable_loops": "unknown (≥)",
     "partially_explained": "partly explained (≥)",
@@ -211,7 +211,7 @@ def analyze(
             check=False,
         )
         error = done.stderr.strip().splitlines()[-1] if done.returncode else ""
-        status = {
+        status: dict[str, Any] = {
             "status": "ok" if done.returncode == 0 else "crashed",
             "error": error[:300],
         }
@@ -308,7 +308,7 @@ def metrics(run_dir: Path) -> dict:
             }
         )
     row["parts"] = sorted(parts, key=lambda p: site_order(p["site"]))
-    late = Counter()
+    late: Counter = Counter()
     episodes: list[dict] = []
     pooled: list[dict] = []
     for episode in report["validation"]["episodes"]:
@@ -558,9 +558,10 @@ def _annotate(ax, history, picks: list[int], key: str) -> None:
 def _jumps(history: list[dict], key: str, count: int) -> list[tuple[int, float, float]]:
     """Largest changes between consecutive analyzed versions."""
     seen = [
-        (v["index"], _value(v, key)[0])
+        (v["index"], value)
         for v in history
-        if _value(v, key)[0] is not None
+        for value in [_value(v, key)[0]]
+        if value is not None
     ]
     deltas = [(b[0], a[1], b[1]) for a, b in zip(seen, seen[1:]) if a[1] != b[1]]
     return sorted(deltas, key=lambda d: -abs(d[2] - d[1]))[:count]
@@ -572,9 +573,10 @@ def _level_changes(
     """Largest changes that last: the new level holds for `hold` more versions
     (within 25%), so a change reverted at once is not picked."""
     seen = [
-        (v["index"], _value(v, key)[0])
+        (v["index"], value)
         for v in history
-        if _value(v, key)[0] is not None
+        for value in [_value(v, key)[0]]
+        if value is not None
     ]
     changes = []
     for i in range(1, len(seen)):
@@ -999,11 +1001,11 @@ def _old_scores(path: Path | None) -> dict[int, float]:
     return scores
 
 
-def _old_findings(path: Path | None) -> dict[int, str]:
+def _old_findings(path: Path | None) -> dict[int, str | None]:
     if path is None:
         return {}
     old = json.loads(path.read_text())
-    out = {}
+    out: dict[int, str | None] = {}
     for v in old:
         summary = v.get("summary") or v
         finding = summary.get("finding")
@@ -1091,14 +1093,14 @@ def findings(history: list[dict], compare: Path | None) -> str:
         earlier = [u for u in history if u["index"] < source["index"]]
         if not earlier:
             continue
-        before = earlier[-1]
+        prior = earlier[-1]
         reverts.append(
             f"- v{source['index']} \"{_short(undone, 60)}\" changed the planning "
-            f"rate {_fmt(before, 'planning_rate_pct')}% → "
+            f"rate {_fmt(prior, 'planning_rate_pct')}% → "
             f"{_fmt(source, 'planning_rate_pct')}%, median squares per searching "
-            f"decision {_fmt(before, 'squares_median', 0)} → "
+            f"decision {_fmt(prior, 'squares_median', 0)} → "
             f"{_fmt(source, 'squares_median', 0)}, plan share "
-            f"{_fmt(before, 'followed_low')} → {_fmt(source, 'followed_low')}; "
+            f"{_fmt(prior, 'followed_low')} → {_fmt(source, 'followed_low')}; "
             f"v{v['index']} reverted it (planning rate "
             f"{_fmt(v, 'planning_rate_pct')}%)."
         )
@@ -1131,7 +1133,7 @@ def findings(history: list[dict], compare: Path | None) -> str:
                 f"{previous.get('solved')}/3 → {v.get('solved')}/3"
             )
         previous = v
-    solved = sorted({v.get("solved") for v in ok if v.get("solved") is not None})
+    solved = sorted({v["solved"] for v in ok if v.get("solved") is not None})
     lines += changes or [
         f"- No change: every analyzed version solved {solved[0] if solved else '—'} "
         "of the 3 held-out episodes."
@@ -1166,16 +1168,16 @@ def findings(history: list[dict], compare: Path | None) -> str:
     if old_scores or old_findings:
         rows = []
         for v in ok:
-            before = old_scores.get(v["index"])
+            old_score = old_scores.get(v["index"])
             now = _value(v, "prev_planning_score")[0]
             changed_verdict = old_findings.get(v["index"]) not in (
                 None,
                 v.get("finding"),
             )
-            changed_score = (before is None) != (now is None) or (
-                before is not None
+            changed_score = (old_score is None) != (now is None) or (
+                old_score is not None
                 and now is not None
-                and abs(before - now) > 0.01 * max(1, abs(before))
+                and abs(old_score - now) > 0.01 * max(1, abs(old_score))
             )
             if not (changed_verdict or changed_score):
                 continue
@@ -1187,7 +1189,7 @@ def findings(history: list[dict], compare: Path | None) -> str:
             rows.append(
                 f"| v{v['index']} | {FINDINGS.get(old_findings.get(v['index']), '—')} | "
                 f"{FINDINGS.get(v.get('finding'))} | "
-                f"{'—' if before is None else f'{before:.2f}'} | "
+                f"{'—' if old_score is None else f'{old_score:.2f}'} | "
                 f"{_fmt(v, 'prev_planning_score')} | "
                 f"{'; '.join(why[:2]) or '—'} |"
             )

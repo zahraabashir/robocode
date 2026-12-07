@@ -49,6 +49,8 @@ import json
 import re
 from collections import Counter, deque
 
+import numpy as np
+
 from .policy_runner import boolean_grid
 
 SCAN_DEPTH = 4
@@ -152,7 +154,7 @@ def containers(values: dict, depth: int = SCAN_DEPTH, limit: int = SCAN_LIMIT):
 GROWTH_STEPS = 3
 
 
-def _neighbours(grid):
+def _neighbours(grid: np.ndarray) -> np.ndarray:
     """Cells next to (or on) a True cell of a 2-D boolean grid, 8-connected."""
     near = grid.copy()
     near[1:, :] |= grid[:-1, :]
@@ -218,7 +220,7 @@ def _grid_changes(values: dict, grids: dict, growth: Counter, stamped: set) -> N
 def _iterated_grows(run, name: str) -> bool:
     """The list a `for` loop iterates gains items while it is being iterated."""
     members = run.capture.members
-    old = None
+    old: int | None = None
     for index, ((kind, frame), replaced) in enumerate(
         zip(run.capture.frames(), run.capture.replaced)
     ):
@@ -227,11 +229,12 @@ def _iterated_grows(run, name: str) -> bool:
             return False
         value = frame.get(name)
         entry = members[index].get(name) if index < len(members) else None
+        size: int | None
         if type(value) is list:
             size = len(value)
         else:
             size = entry[0] if entry is not None and entry[3] else None
-        if kind != "edited" and None not in (old, size) and size > old:
+        if kind != "edited" and old is not None and size is not None and size > old:
             return True
         old = size
     return False

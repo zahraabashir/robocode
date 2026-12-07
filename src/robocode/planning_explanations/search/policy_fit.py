@@ -161,7 +161,7 @@ def fit_heuristics(entries: list, goal_path: str) -> list[tuple]:
         rows.append((entry[0], cost, high, low, straight))
     if not rows:
         return []
-    fits = []
+    fits: list[tuple] = []
     if all(_close(p, g) for p, g, *_ in rows):
         fits.append(("g", "", ()))
     for priority in ("g+h", "h"):
@@ -180,7 +180,9 @@ def fit_heuristics(entries: list, goal_path: str) -> list[tuple]:
         if scaled and scaled[0] > 0 and all(_close(w, scaled[0]) for w in scaled):
             weight = _snap(
                 scaled[0],
-                lambda w: all(base(g) + s * w == p for p, g, _, _, s in rows if s > 0),
+                lambda w, base=base: all(
+                    base(g) + s * w == p for p, g, _, _, s in rows if s > 0
+                ),
             )
             fits.append((priority, "euclidean", (float(weight),)))
     return fits

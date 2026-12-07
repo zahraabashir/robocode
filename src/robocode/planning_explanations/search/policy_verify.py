@@ -21,6 +21,7 @@ import json
 import math
 import random
 from collections import Counter, deque
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from itertools import chain
 from operator import itemgetter
@@ -682,7 +683,7 @@ def check_edit(
     return record
 
 
-def _array_point(array):
+def _array_point(array: np.ndarray) -> Callable[[Any], tuple[float, float]]:
     rows, columns = array.shape[:2]
 
     def point(cell) -> tuple[float, float]:
@@ -772,7 +773,7 @@ def link_plan(points: tuple, parents: dict, readout) -> bool:
 def _turned(point: tuple, rx: float, ry: float) -> tuple:
     """A waypoint rotated 90 degrees about the robot; a pose's angle turns too."""
     x, y = point[0], point[1]
-    turned = (rx - (y - ry), ry + (x - rx))
+    turned: tuple = (rx - (y - ry), ry + (x - rx))
     if len(point) == 3:
         turned += ((point[2] + math.pi / 2 + math.pi) % (2 * math.pi) - math.pi,)
     return turned

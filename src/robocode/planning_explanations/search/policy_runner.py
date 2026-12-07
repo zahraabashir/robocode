@@ -208,7 +208,7 @@ class FakeClock:
             setattr(module, name, self.read)
         for name in ("time_ns", "monotonic_ns", "perf_counter_ns", "process_time_ns"):
             setattr(module, name, self.read_ns)
-        module.sleep = self.sleep
+        setattr(module, "sleep", self.sleep)
         self.module = module
 
     def reset(self) -> None:
@@ -483,7 +483,7 @@ def _same_items(left: tuple, right: tuple) -> bool:
         return False
 
 
-def _nested_tuple(value):
+def _nested_tuple(value: Any) -> Any:
     return tuple(map(_nested_tuple, value)) if type(value) is list else value
 
 
@@ -865,7 +865,7 @@ class RunCapture:
         self._sizes = sizes
         self.members.append(members)
 
-    def _item(self, value):
+    def _item(self, value: Any) -> Any:
         """An immutable plain copy of one container item, or OPAQUE."""
         kind = type(value)
         if kind in _SCALARS:
@@ -1681,7 +1681,7 @@ _NEW_VALUES = (
 _SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
 
 
-def _scope_walk(node):
+def _scope_walk(node: ast.AST) -> Iterator[ast.AST]:
     """Nodes under `node` that belong to its own function (no nested scopes)."""
     stack = [node]
     while stack:

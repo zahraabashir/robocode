@@ -120,7 +120,8 @@ class CrossCallCausalityTest(unittest.TestCase):
         ).replace(
             "    def get_action(self, state):\n",
             "    def get_action(self, state):\n"
-            "        return (0.035 * math.cos(self.angle), 0.035 * math.sin(self.angle))\n",
+            "        return (0.035 * math.cos(self.angle), "
+            "0.035 * math.sin(self.angle))\n",
         )
         _, episode = analyze(source)
         rejected = [
@@ -227,6 +228,7 @@ class CrossCallCausalityTest(unittest.TestCase):
             self.assertEqual(len(chosen[site]), 8)
 
     def test_producer_first_selection_fills_and_caps_with_seeded_draws(self):
+        """Runs that produced a part are chosen first, capped, with seeded draws."""
         counts = {"a": 20, "b": 5}
         many = {"a": set(range(12))}
         chosen = _sample_runs(counts, many, "validation", (0, 1), 8)
@@ -282,6 +284,7 @@ class JudgeProbeTest(unittest.TestCase):
         self.rerouted.parents[(2, 2)] = (2, 1) if old == (1, 2) else (1, 2)
 
     def judge(self, patched, observed) -> dict:
+        """The probe verdict for a patched search and the plan observed after it."""
         return judge_probe(
             self.rule,
             self.binding,
@@ -309,16 +312,19 @@ class JudgeProbeTest(unittest.TestCase):
         self.assertEqual((binding.skip, binding.endpoint), (1, (2, 2)))
 
     def test_predicted_change_is_replayed(self):
+        """A plan change the patched search predicts is checked by a replay."""
         predicted = read_plan(self.rerouted, _point, self.binding)
         outcome = self.judge(self.rerouted, predicted)
         self.assertEqual(outcome["status"], "replay")
         self.assertTrue(outcome["changed"])
 
     def test_unchanged_plan_is_unresolved(self):
+        """A probe that leaves the plan unchanged cannot decide anything."""
         outcome = self.judge(self.engine, self.points)
         self.assertEqual(outcome["reason"], "plan_unchanged")
 
     def test_lost_endpoint_is_unresolved_whatever_is_stored(self):
+        """Losing the endpoint leaves the probe unresolved, whatever is stored."""
         patched = copy.deepcopy(self.engine)
         del patched.parents[(2, 2)]
         for observed in ((), ((-1.0, -1.0),), self.points):
@@ -329,12 +335,14 @@ class JudgeProbeTest(unittest.TestCase):
             )
 
     def test_path_to_another_destination_is_unresolved(self):
+        """A path to a different destination leaves the probe unresolved."""
         other = read_plan(self.engine, _point, Binding(0, (3, 2), ()))
         outcome = self.judge(self.engine, other)
         self.assertEqual(outcome["reason"], "destination_changed")
         self.assertEqual(outcome["rebound"]["endpoint"], (3, 2))
 
     def test_stale_plan_for_a_kept_endpoint_is_a_counterexample(self):
+        """A stored plan that misses a kept endpoint's new path is a counterexample."""
         outcome = self.judge(self.rerouted, self.points)
         self.assertEqual(
             (outcome["status"], outcome["reason"]),

@@ -165,7 +165,7 @@ def _bind_some(rule: PlanRule, points: tuple, engine, point) -> Binding:
     path = _path(engine.parents, engine.root, endpoint)
     position = {cell: i for i, cell in enumerate(path)}
     places = [position.get(c) for c in cells]
-    if None in places or places != sorted(set(places)):
+    if None in places or places != sorted({p for p in places if p is not None}):
         raise ValueError("Waypoints are not in order on the chain to the goal")
     if not any(c != endpoint for c in cells):
         # Only the destination: nothing of the search's route is stored.
@@ -191,7 +191,7 @@ def bind_plan(rule: PlanRule, points, engine, point) -> Binding:
         raise ValueError("No represented path")
     inverse = _inverse(engine, point)
     endpoint = inverse[tuple(mapped[-1])]
-    tail = points[-1:] if rule.tail else ()
+    tail: tuple = points[-1:] if rule.tail else ()
     replaced = rule.tail == TAIL_REPLACES
     if replaced:
         # The final point stands in for one more cell, which the policy dropped.

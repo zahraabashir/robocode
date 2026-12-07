@@ -5,6 +5,7 @@ import json
 import math
 import unittest
 from dataclasses import asdict
+from typing import Any
 
 import numpy as np
 
@@ -16,6 +17,7 @@ from robocode.planning_explanations.search.policy_causality import (
     bind_plan,
 )
 from robocode.planning_explanations.search.policy_discovery import (
+    FrozenPolicyBank,
     decisions,
     discover_policy,
     validate_policy,
@@ -227,7 +229,7 @@ class EngineTest(unittest.TestCase):
 
     def spec(self, **changes) -> GridSpec:
         """Astra's fitted ingredients, with any changes."""
-        values = {
+        values: dict[str, Any] = {
             "selection": "min",
             "priority": "g+h",
             "heuristic": "fitted",
@@ -288,6 +290,10 @@ class EngineTest(unittest.TestCase):
 
 class AstraStyleTest(unittest.TestCase):
     """The disc-world copy of Astra's A* is found, measured and validated."""
+
+    program: PolicyProgram
+    bank: FrozenPolicyBank
+    validation: dict
 
     @classmethod
     def setUpClass(cls):

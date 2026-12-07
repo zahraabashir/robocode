@@ -125,7 +125,8 @@ class KinderDomain:
         self.env = VariableObjectCountEnv(**kwargs)
         self.action_space = self.env.action_space
         self.observation_space = self.env.observation_space
-        self.robot_type = self.observation_space.get_type("crv_robot")
+        # The wrapper attaches `get_type` to the space at run time.
+        self.robot_type = getattr(self.observation_space, "get_type")("crv_robot")
 
     def describe(self) -> dict:
         """Manifest entry: the exact environment configuration."""

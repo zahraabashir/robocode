@@ -17,8 +17,8 @@ never reads a concrete snapshot to decide a step.
 import heapq
 import math
 from collections.abc import Callable
-from operator import itemgetter
 from dataclasses import dataclass, field
+from operator import itemgetter
 from typing import Any
 
 Cell = tuple[int, int]

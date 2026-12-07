@@ -544,9 +544,9 @@ def proposals(
     Ingredients fitted on development runs come first (one set per binding and
     goal), then the fixed menu. Both are verified the same way.
     """
-    fits = fits or [None] * len(roles)
+    chosen: list[dict | None] = list(fits) if fits else [None] * len(roles)
     seen: set = set()
-    for explanation in _proposals(site, roles, fits):
+    for explanation in _proposals(site, roles, chosen):
         if explanation.identifier not in seen:
             seen.add(explanation.identifier)
             yield explanation
