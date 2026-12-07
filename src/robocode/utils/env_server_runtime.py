@@ -24,11 +24,16 @@ import argparse
 import gc
 import json
 import logging
+import os
 import secrets
+import signal
 import socketserver
 import sys
 import threading
+import time
 import traceback
+from collections import Counter
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +43,7 @@ from hydra.utils import instantiate
 from omegaconf import OmegaConf
 from relational_structs import Object, ObjectCentricState, Type
 
+from robocode.environments.variable_count import VariableCountEnv
 from robocode.primitives import crv_motion_planning, crv_motion_planning_grasp
 from robocode.primitives.check_action_collision import check_action_collision
 from robocode.primitives.crv_motion_planning import CRVActionLimits, CRVConfig
@@ -148,6 +154,118 @@ _RENDER_LOCK = threading.Lock()
 # for a later collection to finalize on an unrelated thread. This lock additionally
 # keeps two threads from building or freeing GL contexts at the same time.
 _ENV_LIFECYCLE_LOCK = threading.Lock()
+
+# Minimum seconds between rewrites of the usage file while requests stream in.
+_USAGE_WRITE_INTERVAL_S = 1.0
+
+
+class _UsageCounts:
+    """The agent's requests to this server, counted by command for the results.
+
+    Counted at the dispatch boundary by request command, like the telemetry in
+    ``_log_agent_op``, so the server's own reset at connect time and the
+    save/restore inside render_state never count. ``ok`` holds requests that
+    succeeded and ``failed`` those that raised.
+
+    The totals go to *path* as JSON. The file is rewritten whenever a connection
+    opens or closes, at most every ``_USAGE_WRITE_INTERVAL_S`` while requests
+    arrive, and when the server receives SIGTERM at the end of the run (see
+    ``main``), so the final file holds every request. A request is counted
+    before its reply is sent.
+
+    For a variable-count env the file also holds ``sizes``: ``built``, every object
+    count any served env built a backend for (read from the env's own cache, so it
+    does not rely on the hold-out check); ``served``, the count of each successful
+    agent reset; and ``refused``, the size each failed reset or render_state asked
+    for (``"state"`` when it sent a state instead of a count). With
+    ``hold_out_from_synthesis`` on, ``built`` and ``served`` must hold design
+    counts only.
+    """
+
+    def __init__(self, path: Path | None) -> None:
+        self._path = path
+        self._lock = threading.Lock()
+        self._ok: Counter[str] = Counter()
+        self._failed: Counter[str] = Counter()
+        self._connections = 0
+        self._last_write = float("-inf")
+        self._sizes_seen = False
+        self._built: set[int] = set()
+        self._served: Counter[int] = Counter()
+        self._refused: Counter[str] = Counter()
+
+    def add_connection(self) -> None:
+        """Count a new client connection and write the totals."""
+        with self._lock:
+            self._connections += 1
+            self._write()
+
+    def add_request(self, cmd: str, ok: bool) -> None:
+        """Count one dispatched request."""
+        with self._lock:
+            (self._ok if ok else self._failed)[cmd] += 1
+            if time.monotonic() - self._last_write >= _USAGE_WRITE_INTERVAL_S:
+                self._write()
+
+    def add_sizes(self, env: Any, request: dict[str, Any] | None, ok: bool) -> None:
+        """Record the sizes behind one request (or the connection's first reset)."""
+        if not isinstance(env, VariableCountEnv):
+            return
+        with self._lock:
+            self._sizes_seen = True
+            self._built.update(env.built_counts)
+            if request is None:
+                return
+            if ok and request.get("cmd") == "reset":
+                self._served[int(env.current_count)] += 1
+            asked = _asked_size(request)
+            if not ok and asked is not None:
+                self._refused[asked] += 1
+
+    def flush(self) -> None:
+        """Write the current totals."""
+        with self._lock:
+            self._write()
+
+    def _write(self) -> None:
+        self._last_write = time.monotonic()
+        if self._path is None:
+            return
+        data = {
+            "connections": self._connections,
+            "ok": dict(self._ok),
+            "failed": dict(self._failed),
+        }
+        if self._sizes_seen:
+            data["sizes"] = {
+                "built": sorted(self._built),
+                "served": {str(k): n for k, n in sorted(self._served.items())},
+                "refused": dict(self._refused),
+            }
+        tmp = self._path.with_name(self._path.name + ".tmp")
+        try:
+            tmp.write_text(json.dumps(data, sort_keys=True), encoding="utf-8")
+            os.replace(tmp, self._path)
+        except OSError:
+            logger.warning("Could not write %s", self._path, exc_info=True)
+
+
+def _asked_size(request: dict[str, Any]) -> str | None:
+    """The size a reset or render_state request asked for, as a log key."""
+    cmd = request.get("cmd")
+    if cmd == "reset":
+        options = request.get("options")
+        if isinstance(options, dict):
+            if "object_count" in options:
+                return str(options["object_count"])
+            if "init_state" in options:
+                return "state"
+    elif cmd == "render_state":
+        if request.get("state") is not None:
+            return "state"
+        if request.get("object_count") is not None:
+            return str(request["object_count"])
+    return None
 
 
 class _HandleRegistry:
@@ -288,12 +406,18 @@ class _EnvServer(socketserver.ThreadingTCPServer):
         sandbox_dir: Path,
         *,
         strict: bool = False,
+        step_limit: int | None = None,
+        usage_path: Path | None = None,
     ) -> None:
         super().__init__(("0.0.0.0", 0), _EnvRequestHandler)
         self.env_config = env_config
         self.token = token
         self.sandbox_dir = sandbox_dir
         self.strict = strict
+        # Fallback evaluation step limit (fixed-count envs); None disables the
+        # per-episode limit entirely. See _StepLimit.
+        self.step_limit = step_limit
+        self.usage = _UsageCounts(usage_path)
 
 
 class _EnvRequestHandler(socketserver.StreamRequestHandler):
@@ -303,11 +427,20 @@ class _EnvRequestHandler(socketserver.StreamRequestHandler):
 
     def handle(self) -> None:
         logger.info("New connection from %s", self.client_address)
+        self.server.usage.add_connection()
+        # This connection's successful requests by command, for its closing log line.
+        requests: Counter[str] = Counter()
         with _ENV_LIFECYCLE_LOCK:
             env = instantiate(OmegaConf.create(self.server.env_config))
+            # Every env served to the agent is a synthesis env: one with held-out
+            # instances refuses to load them (BaseEnv.restrict_to_synthesis). The
+            # runner's evaluation env is built separately and is never restricted.
+            if hasattr(env, "restrict_to_synthesis"):
+                env.restrict_to_synthesis()
             # Reset once so get_state/set_state/render work before the client
             # issues its own reset (mirrors the MCP server's env setup).
             env.reset(seed=0)
+        self.server.usage.add_sizes(env, None, ok=True)
         # Per-connection handle table backing the remote-object proxy (used only
         # by the devectorize/vectorize/getattr/call commands).
         registry = _HandleRegistry()
@@ -315,6 +448,11 @@ class _EnvRequestHandler(socketserver.StreamRequestHandler):
         # reset/step/set_state), so this init reset and the render/collision
         # save-restore bookkeeping never enter the stream. Host-side sink.
         telemetry_state = {"steps": 0, "ended": False}
+        step_limit = (
+            _StepLimit(fallback=self.server.step_limit)
+            if self.server.step_limit is not None
+            else None
+        )
         try:
             for line in self.rfile:
                 request = json.loads(line)
@@ -340,16 +478,23 @@ class _EnvRequestHandler(socketserver.StreamRequestHandler):
                         self.server.sandbox_dir,
                         registry,
                         strict=self.server.strict,
+                        step_limit=step_limit,
                     )
                 except Exception as exc:  # pylint: disable=broad-exception-caught
                     logger.error(
                         "Request %s failed:\n%s", request, traceback.format_exc()
                     )
                     payload = {"error": f"{type(exc).__name__}: {exc}"}
+                    self.server.usage.add_sizes(env, request, ok=False)
+                    self.server.usage.add_request(str(request.get("cmd")), ok=False)
                 else:
                     _log_agent_op(request, payload, telemetry_state)
+                    self.server.usage.add_sizes(env, request, ok=True)
+                    self.server.usage.add_request(str(request["cmd"]), ok=True)
+                    requests[str(request["cmd"])] += 1
                 self.wfile.write(json.dumps(payload).encode("utf-8") + b"\n")
         finally:
+            self.server.usage.flush()
             # Drop everything holding the env before collecting, so the collection
             # below actually finalizes it here. See _ENV_LIFECYCLE_LOCK.
             registry.clear()
@@ -360,7 +505,12 @@ class _EnvRequestHandler(socketserver.StreamRequestHandler):
                     logger.warning("env.close() failed", exc_info=True)
                 del env
                 gc.collect()
-            logger.info("Connection from %s closed", self.client_address)
+            logger.info(
+                "Connection from %s closed after %s",
+                self.client_address,
+                ", ".join(f"{n} {cmd}" for cmd, n in sorted(requests.items()))
+                or "no requests",
+            )
 
 
 def _log_agent_op(
@@ -401,6 +551,35 @@ def _log_agent_op(
         pass  # telemetry must never break the connection
 
 
+@dataclass
+class _StepLimit:
+    """One connection's evaluation step limit (neutral prompt only).
+
+    Each agent episode is truncated once it reaches the step limit evaluation uses,
+    so development episodes end where evaluation episodes do. The number itself is
+    never reported; the agent sees only ``truncated=True``. A variable-count env's
+    limit depends on the instance's object count (``max_steps_for_count``); any
+    other env uses ``fallback``, the configured ``max_steps``.
+    """
+
+    fallback: int
+    steps: int = 0
+    limit: int | None = None
+
+    def start(self, env: Any) -> None:
+        """Begin an episode on *env* (just reset)."""
+        if isinstance(env, VariableCountEnv):
+            self.limit = env.max_steps_for_count(env.current_count)
+        else:
+            self.limit = self.fallback
+        self.steps = 0
+
+    def count_step(self) -> bool:
+        """Count one step; return True once the episode has reached its limit."""
+        self.steps += 1
+        return self.limit is not None and self.steps >= self.limit
+
+
 def _dispatch(
     env: Any,
     request: dict[str, Any],
@@ -408,14 +587,19 @@ def _dispatch(
     registry: _HandleRegistry,
     *,
     strict: bool = False,
+    step_limit: _StepLimit | None = None,
 ) -> dict[str, Any]:
     """Execute one decoded request against the env and encode the reply."""
     cmd = request["cmd"]
     if cmd == "reset":
         obs, info = env.reset(seed=request.get("seed"), options=request.get("options"))
+        if step_limit is not None:
+            step_limit.start(env)
         return {"obs": encode(obs), "info": encode(info)}
     if cmd == "step":
         obs, reward, terminated, truncated, info = env.step(decode(request["action"]))
+        if step_limit is not None and step_limit.count_step():
+            truncated = True
         return {
             "obs": encode(obs),
             "reward": float(reward),
@@ -531,6 +715,13 @@ def main() -> None:
         help="Expose only the generic reset/step blackbox API",
     )
     parser.add_argument(
+        "--step-limit",
+        type=int,
+        default=None,
+        help="Truncate each episode at the evaluation step limit; the value is the "
+        "limit for fixed-count envs",
+    )
+    parser.add_argument(
         "--token", required=True, help="Auth token required on every request"
     )
     parser.add_argument(
@@ -540,6 +731,11 @@ def main() -> None:
         "--sandbox-dir",
         required=True,
         help="Sandbox dir where render PNGs and approach.py live",
+    )
+    parser.add_argument(
+        "--usage-file",
+        default=None,
+        help="JSON file the agent's request counts are written to",
     )
     args = parser.parse_args()
 
@@ -552,9 +748,22 @@ def main() -> None:
     env.close()
 
     server = _EnvServer(
-        env_config, args.token, Path(args.sandbox_dir), strict=args.strict
+        env_config,
+        args.token,
+        Path(args.sandbox_dir),
+        strict=args.strict,
+        step_limit=args.step_limit,
+        usage_path=Path(args.usage_file) if args.usage_file else None,
     )
     port = server.server_address[1]
+
+    # env_server_running ends the run with SIGTERM: write the final request counts
+    # first. Every request a client got a reply for is already counted.
+    def _stop(_signum: int, _frame: Any) -> None:
+        server.usage.flush()
+        sys.exit(0)
+
+    signal.signal(signal.SIGTERM, _stop)
     Path(args.port_file).write_text(str(port), encoding="utf-8")
     logger.info("Serving env %s on port %d", env_config.get("_target_"), port)
     server.serve_forever()

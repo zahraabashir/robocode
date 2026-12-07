@@ -4,6 +4,10 @@ defaults:
   - environment: small_maze
   - _self_
 
+# all: develop and evaluate (default). develop: save an agentic policy for later
+# evaluation with `python experiments/evaluate_runs.py <run-folder>`.
+mode: all
+
 # Replicate identifier and seed for randomness we control locally (for example,
 # action-space sampling). It does not seed remote language-model generation.
 replicate_seed: 42

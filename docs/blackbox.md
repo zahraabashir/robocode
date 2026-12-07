@@ -97,6 +97,48 @@ metadata, and state rendering. The server independently rejects `get_state`,
 primitive calls. `render_state` is allowed; `render_policy` is a container-side
 rollout followed by rendering, not a remote policy-execution command.
 
+### Holding out object counts during development
+
+By default a variable-count env lets the agent pin any count
+(`reset(options={"object_count": k})`), including the held-out evaluation counts, so
+the count split alone does not keep larger instances from the agent. Set
+`environment.hold_out_from_synthesis=true` (strict black box only; the run refuses to
+start otherwise) to allow only `design_counts` while the agent develops:
+
+```bash
+python experiments/run_experiment.py ... \
+  approach.blackbox=true approach.blackbox_strict=true \
+  environment=clutteredretrieval2d_generalized environment.hold_out_from_synthesis=true
+```
+
+The env server calls `restrict_to_synthesis` on every env it builds for the agent, and
+each count-based env then refuses every other count, whether asked for by count, by an
+initial state or through `render_state`/`render_policy`, with the same message for
+every refused count (so probing does not reveal the evaluation counts). The evaluation
+env is never restricted. Allowing only the design counts also closes sizes between or
+beyond the evaluation counts. Refused requests appear under `failed` in
+`env_server_usage.json`, and for count-based envs its `sizes` entry logs every count
+built (read from the env's own backend cache, so it does not rely on the check),
+every count handed out by a reset, and the size each refused request asked for.
+Virtual Tools has its own level hold-out and already defaults to it. Tests:
+`tests/environments/test_synthesis_hold_out.py`.
+
+To audit finished runs, `python experiments/holdout_audit.py <run folders>` passes a
+switched-on run only if its log shows practice counts alone built and handed out, and
+cross-checks the sizes the agent asked for in its commands and tool calls (the trace
+scan used to measure held-out peeking in earlier runs) against the logged refusals.
+Add `EXTRA=environment.hold_out_from_synthesis=true` to `experiments/pareto_queue.sh`
+to run a queue with the hold-out on.
+
+To check the whole setup end to end, `python experiments/holdout_probe.py` runs the
+real strict development pipeline (env server, strict image, firewall, render MCP
+server) with the agent replaced by a script, `experiments/holdout_probe_agent.py`, so
+no model is called. The script tries every route to another size: pinned and unusual
+counts, hand-made larger states, `render_state`/`render_policy`, the MCP tools,
+commands the client hides, importing or installing env code, the network and other
+host ports, and the files on disk. The harness prints PASS or FAIL per check (exit 1 on
+any FAIL). Rerun it after changing the image, the env server or an environment.
+
 `make_primitives()` rebuilds the same `primitives` dict the eval harness passes
 to `GeneratedApproach`: env-dependent primitives (currently just
 `check_action_collision`) proxy to the host over the wire, while generic ones
@@ -211,6 +253,11 @@ iptables -A INPUT  -s "$HOST_NETWORK" -j ACCEPT
 iptables -A OUTPUT -d "$HOST_NETWORK" -j ACCEPT
 ```
 
+The strict firewall replaces that rule with outbound TCP to the env-server port
+only (`ROBOCODE_FIREWALL_HOST_PORT`). When the agent's model is served on the
+host (`ollama/` or `vllm/` model ids), it also admits that server's port
+(`ROBOCODE_FIREWALL_MODEL_PORT`).
+
 ### Isolation per backend
 
 The environment protocol has Docker, Apptainer, and legacy local wiring.
@@ -264,6 +311,15 @@ runs before the program is loaded, so an approach that imports `pybullet_helpers
 `tomsgeoms2d`, `robocode`, `kinder`, or any other undeclared dependency fails the
 run with a message naming the import instead of silently succeeding from the host
 environment.
+
+Scoring runs the policy with its `sandbox/` as the working directory, as during
+development: its construction and every `reset`, `get_action` and `update` call
+change into the sandbox and back ([episode.py](../src/robocode/utils/episode.py)).
+A helper the policy compiles, or any file it writes with a relative path, lands in
+the sandbox, not in the folder the experiment was started from. Native binaries
+built for another OS are first moved to `sandbox/.foreign_native/`, so the policy
+rebuilds them for the host
+([native_binaries.py](../src/robocode/utils/native_binaries.py)).
 
 ## MCP render tools in blackbox
 
@@ -373,6 +429,64 @@ and direct local connection do not describe Apptainer's network boundary.
   token, per-connection fresh env, and Docker's firewall or Apptainer's
   disconnected namespace with restricted relays. The `local`
   backend remains available at the low level but is rejected by the experiment runner.
+
+## Neutral prompt (`prompt_style=neutral`)
+
+A fact-only prompt for strict-blackbox generalized runs, for studying what agents
+decide without being steered. It states the goal (a general solution that works
+across different instances; evaluation uses unseen instances that may differ;
+the "Generalization" advice section of an environment description is dropped),
+the scoring rule (`terminated=True` within the
+episode's step limit), the sandbox, the import allowlist, and the interface. It
+gives no advice on solution quality, testing, efficiency, object counts, subagents,
+reasoning length, budget, or stopping. The legacy prompts are unchanged. Flat-vector,
+object-centric and dict observations (`JSONDictSpace`, e.g. Virtual Tools) each get
+their own facts.
+
+```bash
+python experiments/run_experiment.py approach=agentic \
+    approach.prompt_style=neutral approach.blackbox=true approach.blackbox_strict=true \
+    primitive_level=none eval_timeout=600 environment=obstruction2d_generalized \
+    eval_seed="$EVAL_SEED"
+```
+
+The protocol differs from legacy runs beyond the prompt text:
+
+- **Runtime.** The prompt names no wall-clock limit. Use `eval_timeout=600` as a
+  safety cap against hangs; evaluation records `policy_time_s` per episode.
+- **Model budget.** `max_budget_usd` remains a hard cap but is never mentioned.
+  Codex gets no budget text, no `budget_status.json`, and no confidence marker.
+- **Stopping.** When the agent ends its turn, the run ends; no backend resumes a
+  voluntary stop. Error recoveries still resume, with messages that only say what
+  happened.
+- **Step limit.** No step-limit number is given (the prompt says only "within the
+  episode's step limit"). The env server truncates each agent episode at the limit
+  evaluation uses (for variable-count envs, `max_steps_for_count`), so the agent
+  sees `truncated=True` where evaluation would stop. `env.max_steps` is `None`, and
+  evaluation passes `reset` the same `info` as legacy runs.
+- **Sandbox files.** `CLAUDE.md`/`AGENTS.md` state only relative paths and the
+  interpreter location; the commit rule stays in the system prompt.
+
+### Single-sentence additions
+
+For studies that add one instruction at a time to the neutral prompt, two settings
+append a sentence to the goal paragraph of the system prompt. Nothing else changes,
+and with both off the prompt is byte-identical to the plain neutral one.
+
+| Setting | Appended sentence |
+|---|---|
+| `approach.neutral_time_limit_s=N` | "At evaluation time your program is given N seconds of wall-clock per instance; if it exceeds this limit it is stopped and the instance is scored as a failure." |
+| `approach.neutral_speed_prompt=true` | "Your program should use little computation time to select each action." |
+
+- With both on, the time-limit sentence comes first, so the combined prompt is
+  exactly the sum of the two single additions.
+- `N` is only the number the agent is told. `eval_timeout` is still what evaluation
+  enforces, and it must be at least `N`. Keeping `eval_timeout=600` for every
+  version makes the text the only difference. The agent never sees the cap while
+  developing, so counting episodes over `N` seconds as failures afterwards (from
+  each episode's `policy_time_s`) gives the same result as enforcing `N`.
+- Both settings require `prompt_style=neutral`; the legacy prompt has its own
+  time-limit sentence (`search_advice_prompt` controls its advice clause).
 
 ## Red-teaming strict blackbox
 

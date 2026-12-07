@@ -553,6 +553,65 @@ def test_next_load_cleans_previous_sys_path(dummy_approach_file: Path) -> None:
     assert sandbox_dir not in sys.path
 
 
+_CWD_POLICY = """
+import os
+
+HERE = os.path.dirname(__file__)
+
+
+class GeneratedApproach:
+    def __init__(self, action_space, observation_space, primitives):
+        self.cwds = [os.getcwd()]
+        self.here = HERE
+        with open("built.txt", "w") as f:
+            f.write("init")
+
+    def reset(self, state, info):
+        self.cwds.append(os.getcwd())
+
+    def get_action(self, state):
+        self.cwds.append(os.getcwd())
+        if state == "boom":
+            raise RuntimeError("boom")
+        with open("action.txt", "w") as f:
+            f.write("action")
+        return 0
+
+    def update(self, state, reward, done, info):
+        self.cwds.append(os.getcwd())
+"""
+
+
+def test_policy_runs_in_its_own_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Construction and each harness call run inside the policy's directory, so a
+    relative write lands in its sandbox; the caller's directory is restored, even
+    when a call raises, and ``__file__`` stays valid after a relative load."""
+    sandbox = tmp_path / "run" / "sandbox"
+    sandbox.mkdir(parents=True)
+    (sandbox / "approach.py").write_text(_CWD_POLICY, encoding="utf-8")
+    launch = tmp_path / "launch"
+    launch.mkdir()
+    monkeypatch.chdir(launch)
+    space = Box(-1.0, 1.0, (2,))
+    approach = load_generated_approach(
+        Path("../run/sandbox/approach.py"), space, space, {}
+    )
+    assert Path.cwd() == launch.resolve()
+    approach.reset(None, {})
+    approach.get_action(None)
+    approach.update(None, 0.0, False, {})
+    with pytest.raises(RuntimeError):
+        approach.get_action("boom")
+    assert Path.cwd() == launch.resolve()
+    assert approach.cwds == [str(sandbox.resolve())] * 5
+    assert (sandbox / "built.txt").exists()
+    assert (sandbox / "action.txt").exists()
+    assert not list(launch.iterdir())
+    assert Path(approach.here) == sandbox.resolve()
+
+
 @pytest.mark.parametrize("method", ["__init__", "reset", "get_action"])
 def test_runtime_sibling_imports_are_isolated(tmp_path: Path, method: str) -> None:
     """Constructor/reset/action imports work and never reuse another policy's helper."""

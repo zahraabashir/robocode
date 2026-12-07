@@ -8,6 +8,7 @@ supports Claude/Codex agentic runs.
 
 import json
 import logging
+import random
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +21,16 @@ from robocode.environments.variable_count import VariableCountEnv
 from robocode.experiment_protocol import EXPERIMENT_ID_PATTERN, validate_eval_seed
 from robocode.primitives import build_primitives
 from robocode.utils.approach_history import get_snapshots, record_episodes
+from robocode.utils.development_checkpoint import (
+    AGENTIC_TARGET,
+    CHECKPOINT,
+    generation_results,
+    load_checkpoint,
+    prepare_evaluation,
+    provenance,
+    save_checkpoint,
+    write_json,
+)
 from robocode.utils.episode import (
     run_episode_with_timeout,
     run_per_instance_eval,
@@ -161,16 +172,70 @@ def run_determinism_check(
 
 
 @hydra.main(version_base=None, config_path="conf", config_name="config")
-def _main(cfg: DictConfig) -> float:
-    """Run a single experiment."""
+def _main(cfg: DictConfig) -> float | None:
+    """Run all stages by default, or save development for later evaluation."""
+    return run_experiment(
+        cfg,
+        Path(HydraConfig.get().runtime.output_dir),
+        HydraConfig.get().runtime.choices.get("environment"),
+    )
+
+
+def evaluate_saved_run(directory: Path, *, overwrite: bool = False) -> float:
+    """Complete a transferred run without Hydra rewriting its original config.
+
+    The checkpoint supplies every experiment setting. Only host paths are rebound;
+    synthesis is never called. An interrupted attempt restarts evaluation from
+    its first episode with a fresh copy of the saved artifact.
+    """
+    directory = directory.resolve()
+    checkpoint = load_checkpoint(directory)
+    results_path = directory / "results.json"
+    if results_path.exists() and not overwrite:
+        logger.info("Skipping completed evaluation: %s", directory)
+        return float(json.loads(results_path.read_text())["mean_eval_reward"])
+    cfg = OmegaConf.create(checkpoint["config"])
+    cfg.approach.output_dir = str(directory)
+    # This also prevents an accidental train() call from starting synthesis.
+    cfg.approach.load_dir = str(directory)
+    result = run_experiment(cfg, directory, checkpoint["env_name"], checkpoint)
+    assert result is not None
+    return result
+
+
+def run_experiment(
+    cfg: DictConfig,
+    output_dir: Path,
+    env_name: str | None = None,
+    checkpoint: dict | None = None,
+) -> float | None:
+    """Shared development/evaluation lifecycle, independent of the CLI."""
+    mode = cfg.get("mode", "all")
+    if mode not in ("all", "develop"):
+        raise ValueError(
+            "mode must be all or develop; use evaluate_runs.py for evaluation"
+        )
+    if mode == "develop" and checkpoint is None:
+        if cfg.approach.get("_target_") != AGENTIC_TARGET or cfg.approach.get(
+            "load_dir"
+        ):
+            raise ValueError(
+                "mode=develop requires a new generalized approach=agentic run"
+            )
+    if checkpoint is None and (output_dir / CHECKPOINT).exists():
+        raise ValueError(
+            "Development already completed; use evaluate_runs.py on this folder"
+        )
     validate_eval_seed_isolation(cfg)
-    replicate_seed = cfg.replicate_seed
-    eval_seed = resolve_eval_seed(cfg)
-    condition_id = resolve_experiment_id(cfg)
-    output_dir = Path(HydraConfig.get().runtime.output_dir)
+    resolve_eval_seed(cfg)
+    resolve_experiment_id(cfg)
+    if (
+        not isinstance(cfg.num_eval_tasks, int)
+        or isinstance(cfg.num_eval_tasks, bool)
+        or cfg.num_eval_tasks <= 0
+    ):
+        raise ValueError("num_eval_tasks must be positive (also in develop mode)")
     output_dir.mkdir(parents=True, exist_ok=True)
-    if condition_id is not None:
-        logger.info("Experiment ID: %s", condition_id)
 
     if cfg.eval_timeout is None:
         raise ValueError(
@@ -178,7 +243,41 @@ def _main(cfg: DictConfig) -> float:
             "evaluation rollout. Use a large value for an effectively unlimited budget."
         )
 
-    env = hydra.utils.instantiate(cfg.environment)
+    # Both immediate and deferred execution initialize the environment identically.
+    if cfg.approach.get("_target_") == AGENTIC_TARGET:
+        random.seed(cfg.replicate_seed)
+        np.random.seed(cfg.replicate_seed)
+    env = None
+    try:
+        env = hydra.utils.instantiate(cfg.environment)
+        return _run_with_environment(cfg, output_dir, env_name, env, checkpoint)
+    except BaseException as exc:
+        if (output_dir / CHECKPOINT).exists():
+            write_json(
+                output_dir / "run_status.json",
+                {
+                    "status": "evaluation_failed",
+                    "error": f"{type(exc).__name__}: {exc}",
+                },
+            )
+        raise
+    finally:
+        if env is not None:
+            env.close()
+
+
+def _run_with_environment(
+    cfg: DictConfig,
+    output_dir: Path,
+    env_name: str | None,
+    env: Any,
+    checkpoint: dict | None,
+) -> float | None:
+    replicate_seed = cfg.replicate_seed
+    eval_seed = resolve_eval_seed(cfg)
+    condition_id = resolve_experiment_id(cfg)
+    if condition_id is not None:
+        logger.info("Experiment ID: %s", condition_id)
 
     # Whitebox telemetry instruments specific registered env classes, so an
     # unregistered env would silently log nothing -- fail loud instead. Blackbox
@@ -195,22 +294,19 @@ def _main(cfg: DictConfig) -> float:
     env_description_path: str | None = None
     if description is not None:
         desc_path = output_dir / "env_description.md"
-        desc_path.write_text(description)
+        if checkpoint is None:
+            desc_path.write_text(description)
         env_description_path = str(desc_path)
 
     primitives = build_primitives(env, cfg.primitives, blackbox=blackbox)
 
     # Write env config for MCP server (if mcp_tools are configured).
     mcp_tools = tuple(cfg.get("mcp_tools", []))
-    if mcp_tools:
+    if mcp_tools and checkpoint is None:
         env_config_path = output_dir / "env_config.json"
         env_config_path.write_text(
             json.dumps(OmegaConf.to_container(cfg.environment, resolve=True))
         )
-
-    # The Hydra environment choice name (e.g. "obstruction2d_medium") is used
-    # to locate pre-written helper files in src/robocode/primitives/<env_name>/.
-    env_name = HydraConfig.get().runtime.choices.get("environment")
 
     # primitives can hold live runtime objects (e.g. the bilevel_models
     # SesameModels dataclass) that OmegaConf tries to structure, and rejects, when
@@ -245,6 +341,11 @@ def _main(cfg: DictConfig) -> float:
     if isinstance(env, VariableCountEnv):
         count_pool = list(env.eval_counts)
         eval_counts = [count_pool[i % len(count_pool)] for i in range(num_eval)]
+    episode_steps = (
+        [cfg.max_steps] * num_eval
+        if eval_counts is None
+        else [env.max_steps_for_count(count) for count in eval_counts]
+    )
 
     # Two eval lifecycles, chosen explicitly. Per-instance approaches spend a
     # global agent budget seed by seed (no single train() step); generalized
@@ -275,7 +376,47 @@ def _main(cfg: DictConfig) -> float:
         mean_steps = results["mean_eval_steps"]
         solve_rate = results["solve_rate"]
     else:
-        approach.train()
+        fresh_agentic = cfg.approach.get(
+            "_target_"
+        ) == AGENTIC_TARGET and not cfg.approach.get("load_dir")
+        if fresh_agentic and checkpoint is None:
+            approach.develop()
+            checkpoint = save_checkpoint(
+                output_dir,
+                cfg,
+                env_name,
+                approach,
+                generate_eval_seeds(eval_seed, num_eval),
+                eval_counts,
+                episode_steps,
+            )
+            if cfg.get("mode", "all") == "develop":
+                logger.info(
+                    "Development complete; evaluate later with evaluate_runs.py %s",
+                    output_dir,
+                )
+                return None
+        if checkpoint is not None:
+            if (
+                checkpoint["eval_seeds"] != generate_eval_seeds(eval_seed, num_eval)
+                or checkpoint["eval_counts"] != eval_counts
+                or checkpoint["episode_max_steps"] != episode_steps
+            ):
+                raise ValueError(
+                    "Evaluation protocol differs from the development checkpoint"
+                )
+            attempt = prepare_evaluation(output_dir)
+            write_json(
+                output_dir / "run_status.json",
+                {"status": "evaluating", "attempt": attempt.name},
+            )
+            write_json(attempt / "host.json", provenance())
+            # Constructor/module random draws must not inherit synthesis-side state.
+            random.seed(replicate_seed)
+            np.random.seed(replicate_seed)
+            approach.load_policy(attempt / "sandbox" / "approach.py")
+        else:
+            approach.train()
 
         # Derive the held-out episode suite only after synthesis has finished.
         # The fixed master seed remains in the experimenter process and is never
@@ -286,7 +427,11 @@ def _main(cfg: DictConfig) -> float:
         if cfg.record_approach_history:
             load_dir = cfg.approach.get("load_dir", None)
             sandbox_dir = (
-                Path(load_dir) / "sandbox" if load_dir else output_dir / "sandbox"
+                output_dir / "sandbox"
+                if checkpoint is not None
+                else (
+                    Path(load_dir) / "sandbox" if load_dir else output_dir / "sandbox"
+                )
             )
             snapshots = get_snapshots(sandbox_dir)
             record_episodes(
@@ -308,11 +453,7 @@ def _main(cfg: DictConfig) -> float:
         for i, s in enumerate(eval_seeds):
             logger.info("Evaluating episode %d/%d", i + 1, num_eval)
             count = eval_counts[i] if eval_counts is not None else None
-            episode_max_steps = (
-                env.max_steps_for_count(count)
-                if count is not None and isinstance(env, VariableCountEnv)
-                else cfg.max_steps
-            )
+            episode_max_steps = episode_steps[i]
             try:
                 episode_result, frames, _ = run_episode_with_timeout(
                     env,
@@ -415,22 +556,24 @@ def _main(cfg: DictConfig) -> float:
         results["count_regimes"] = count_regimes
         results["design_count_solve_rate"] = count_regimes["design"]["solve_rate"]
         results["held_out_count_solve_rate"] = count_regimes["held_out"]["solve_rate"]
-    agent_cost = getattr(approach, "total_cost_usd", None)
-    if agent_cost is not None:
-        results["agent_cost_usd"] = agent_cost
-    num_generations = getattr(approach, "num_generations", None)
-    if num_generations is not None:
-        results["num_generations"] = num_generations
-    gen_metrics = getattr(approach, "generation_metrics", None)
-    if gen_metrics is not None:
-        results.update(gen_metrics.to_dict())
+    results.update(
+        checkpoint["generation_results"]
+        if checkpoint is not None
+        else generation_results(approach, output_dir)
+    )
+    # Native binaries the host could not load (e.g. a Linux .so on macOS), moved out
+    # of the sandbox before scoring so the policy could rebuild them.
+    set_aside = getattr(approach, "set_aside_native_binaries", None)
+    if set_aside is not None:
+        results["eval_set_aside_native_binaries"] = set_aside
     results["eval_seed"] = eval_seed
     results["replicate_seed"] = replicate_seed
     if condition_id is not None:
         results["experiment_id"] = condition_id
     results_path = output_dir / "results.json"
-    with open(results_path, "w", encoding="utf-8") as results_file:
-        json.dump(results, results_file, indent=2)
+    write_json(results_path, results)
+    if checkpoint is not None:
+        write_json(output_dir / "run_status.json", {"status": "evaluation_complete"})
 
     logger.info(
         "Mean reward: %.1f, Mean steps: %.1f, Solve rate: %.2f",

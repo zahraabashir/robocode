@@ -24,6 +24,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from robocode.approaches.base_approach import BaseApproach
+from robocode.utils.native_binaries import set_aside_foreign_native_binaries
 from robocode.utils.strict_blackbox import (
     check_strict_imports,
     module_locations,
@@ -74,6 +75,52 @@ _LOADED_GENERATED_SIBLINGS: dict[str, ModuleType] = {}
 _LOADED_GENERATED_ROOT: Path | None = None
 _LOADED_GENERATED_PATH: str | None = None
 
+# The calls an evaluation harness makes into a generated policy.
+_POLICY_METHODS = ("reset", "get_action", "update")
+
+
+@contextlib.contextmanager
+def _working_directory(directory: Path) -> Iterator[None]:
+    """Run the enclosed code with *directory* as the working directory."""
+    previous = os.getcwd()
+    os.chdir(directory)
+    try:
+        yield
+    finally:
+        os.chdir(previous)
+
+
+def _call_in_directory(
+    method: Callable[..., Any], directory: Path
+) -> Callable[..., Any]:
+    """Wrap *method* so each call runs inside *directory*."""
+
+    def call(*args: Any, **kwargs: Any) -> Any:
+        with _working_directory(directory):
+            return method(*args, **kwargs)
+
+    return call
+
+
+def _run_policy_calls_in(instance: Any, directory: Path) -> None:
+    """Make the harness's calls into *instance* run with *directory* as cwd.
+
+    The wrappers go in the instance's ``__dict__``, so the policy's class and its
+    own calls between methods are untouched.
+    """
+    attributes = getattr(instance, "__dict__", None)
+    if attributes is None:
+        logger.warning(
+            "Generated policy has no instance __dict__; its calls run in the "
+            "caller's working directory, not %s",
+            directory,
+        )
+        return
+    for name in _POLICY_METHODS:
+        method = getattr(instance, name, None)
+        if callable(method):
+            attributes[name] = _call_in_directory(method, directory)
+
 
 def _evict_loaded_generated_siblings() -> None:
     """Remove the previous policy's modules, including runtime imports, and path."""
@@ -116,14 +163,28 @@ def load_generated_approach(
     With ``strict_imports`` (strict blackbox), the program and its sibling modules
     are first checked against :func:`check_strict_imports`, so a program written
     without domain dependencies cannot pick them up from the host at scoring time.
+
+    Native binaries in the policy's directory that were built for another OS (a
+    Linux container's ``.so`` on a macOS host) are moved aside first, so a policy
+    that builds its helpers when missing rebuilds them for the host instead of
+    silently failing to load them (see :mod:`robocode.utils.native_binaries`).
+
+    The policy runs with its own directory as the working directory, as it did
+    during development (the sandbox is the agent's working directory under every
+    container backend): its construction and each ``reset``, ``get_action`` and
+    ``update`` call change into that directory and back. A helper it builds or a
+    file it writes with a relative path lands in its sandbox, not in the directory
+    the experiment was started from. ``__file__`` is absolute for the same reason.
     """
     global _LOADED_GENERATED_ROOT, _LOADED_GENERATED_PATH  # pylint: disable=global-statement
+    path = Path(path).resolve()
     _evict_loaded_generated_siblings()
     if strict_imports:
         # sys.modules wins over sys.path.  Reject a local module that would be
         # silently replaced by an already-loaded host module during scoring.
         check_strict_imports(path, reject_cached_siblings=True)
-    _LOADED_GENERATED_ROOT = path.parent.resolve()
+    set_aside_foreign_native_binaries(path.parent)
+    _LOADED_GENERATED_ROOT = path.parent
     sandbox_dir = str(_LOADED_GENERATED_ROOT)
     if sandbox_dir not in sys.path:
         sys.path.insert(0, sandbox_dir)
@@ -131,20 +192,21 @@ def load_generated_approach(
     modules_before = set(sys.modules)
     try:
         _reject_planner_references(path, primitives)
-        source = path.read_text()
+        source = path.read_text(encoding="utf-8")
         # Set __file__ so the exec'd code can use it (e.g. to locate
         # sibling modules via os.path.dirname(__file__)).  exec() does
         # not set this automatically unlike a normal module import.
         namespace: dict[str, Any] = {"__file__": str(path)}
-        exec(compile(source, str(path), "exec"), namespace)  # pylint: disable=exec-used
-        cls = namespace["GeneratedApproach"]
-        instance = cls(action_space, observation_space, primitives=primitives)
+        code = compile(source, str(path), "exec")
+        with _working_directory(path.parent):
+            exec(code, namespace)  # pylint: disable=exec-used
+            cls = namespace["GeneratedApproach"]
+            instance = cls(action_space, observation_space, primitives=primitives)
+        _run_policy_calls_in(instance, path.parent)
     except BaseException:
         _evict_loaded_generated_siblings()
         raise
-    _remember_loaded_generated_siblings(
-        path.parent.resolve(), set(sys.modules) - modules_before
-    )
+    _remember_loaded_generated_siblings(path.parent, set(sys.modules) - modules_before)
     logger.info("Loaded generated approach from %s", path)
     return instance
 

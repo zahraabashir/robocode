@@ -27,9 +27,12 @@ to one named instance, under the shared ``timeout``.
 from robocode.mcp import (
     MCP_TOOLS_SYSTEM_PROMPT_SUFFIX,
     MCP_TOOLS_SYSTEM_PROMPT_SUFFIX_BLACKBOX,
+    MCP_TOOLS_SYSTEM_PROMPT_SUFFIX_JSON_DICT,
     MCP_TOOLS_SYSTEM_PROMPT_SUFFIX_OBJECT_CENTRIC,
     MCP_TOOLS_SYSTEM_PROMPT_SUFFIX_STRICT_BLACKBOX,
     mcp_tool_descriptions,
+    mcp_tool_name_claude,
+    mcp_tool_name_opencode,
 )
 from robocode.utils.backends import CLAUDE_PROMPT_SUFFIX, OPENCODE_PROMPT_SUFFIX
 from robocode.utils.strict_blackbox import strict_allowlist_description
@@ -63,6 +66,16 @@ _LEARN_SOURCE = (
 )
 _LEARN_BLACKBOX = _BLACKBOX_DISCOVERY + ", and write an optimal approach class. "
 
+# Version-control rule. Shared verbatim by the legacy and neutral system prompts:
+# the approach-history and test-history tools replay these commits.
+_VERSION_CONTROL = (
+    "VERSION CONTROL: This directory is a git repo. After each meaningful "
+    "change to approach.py or supporting modules, run "
+    "`git add -A && git commit -m '<describe what you changed and why>'`. "
+    "Commit often, do not batch everything into one final commit. "
+    "You should commit the approach every time before you test it in the environment. "
+)
+
 # File-writing + version-control discipline. Byte-identical across all four
 # agentic/CDL system prompts.
 SYSTEM_FILE_DISCIPLINE = (
@@ -71,12 +84,7 @@ SYSTEM_FILE_DISCIPLINE = (
     "Never use absolute paths when writing files. "
     "IMPORTANT: Write code often to approach.py as you iterate. You may be "
     "interrupted at any time, so you should make sure that approach.py is "
-    "your best current attempt at all times. "
-    "VERSION CONTROL: This directory is a git repo. After each meaningful "
-    "change to approach.py or supporting modules, run "
-    "`git add -A && git commit -m '<describe what you changed and why>'`. "
-    "Commit often, do not batch everything into one final commit. "
-    "You should commit the approach every time before you test it in the environment. "
+    "your best current attempt at all times. " + _VERSION_CONTROL
 )
 
 # Subagent guidance tails (identical across agentic and CDL). No trailing space:
@@ -206,11 +214,16 @@ _STRICT_BB_IMPORT_RULE = (
 # the strict blackbox; the object-centric state is reconstructed locally, so only
 # the mention of get_state changes there.
 _BB_GET_STATE_COMMENT_VECTOR = "  # numpy snapshot of the full environment state"
-_BB_SPACE_METADATA_VECTOR = (
+# The space-metadata sentences without the step-limit claim; the neutral prompt
+# states the per-episode limit separately (from reset info).
+_SPACES_VECTOR = (
     "`env.observation_space` and `env.action_space` expose `shape`, `low`, "
-    "`high`, `dtype`, and `sample()`; the same metadata is in `env_spaces.json`. "
-    "`env.max_steps` is the episode step limit used at evaluation time."
+    "`high`, `dtype`, and `sample()`; the same metadata is in `env_spaces.json`."
 )
+_ENV_MAX_STEPS_SENTENCE = (
+    " `env.max_steps` is the episode step limit used at evaluation time."
+)
+_BB_SPACE_METADATA_VECTOR = _SPACES_VECTOR + _ENV_MAX_STEPS_SENTENCE
 _BB_OBS_CONVERSION_VECTOR = (
     "You can also call `env.observation_space.devectorize(obs)` to get an "
     "object-centric view of an observation. It returns an `ObjectCentricState` "
@@ -226,13 +239,13 @@ _STRICT_BB_OBS_VECTOR = (
     "`devectorize`/`vectorize` helper and no feature-name metadata."
 )
 _BB_GET_STATE_COMMENT_OBJECT_CENTRIC = "  # a local ObjectCentricState"
-_BB_SPACE_METADATA_OBJECT_CENTRIC = (
+_SPACES_OBJECT_CENTRIC = (
     "`env.observation_space` describes the objects, NOT a vector: `.types` lists the "
     "object types, `.type_features` maps each type to its feature names, and "
     "`.get_type(name)` fetches one; `env.action_space` exposes `shape`, `low`, "
-    "`high`, `dtype`, and `sample()`. The same metadata is in `env_spaces.json`. "
-    "`env.max_steps` is the episode step limit used at evaluation time."
+    "`high`, `dtype`, and `sample()`. The same metadata is in `env_spaces.json`."
 )
+_BB_SPACE_METADATA_OBJECT_CENTRIC = _SPACES_OBJECT_CENTRIC + _ENV_MAX_STEPS_SENTENCE
 _BB_OBS_CONVERSION_OBJECT_CENTRIC_TEMPLATE = (
     "{subjects} are `ObjectCentricState` objects (the number "
     "of objects VARIES between episodes), not fixed-length arrays. Read a state with "
@@ -244,18 +257,60 @@ _BB_OBS_CONVERSION_OBJECT_CENTRIC_TEMPLATE = (
 )
 
 
+# Dict-observation slots (JSONDictSpace): the observation is a plain dict whose layout
+# the environment description documents, and it is rendered with env.render_state.
+_BB_GET_STATE_COMMENT_JSON_DICT = "  # a dict, laid out like an observation"
+_BB_SPACE_METADATA_JSON_DICT = (
+    "`env.observation_space` is NOT a vector space: observations are plain Python "
+    "dicts of JSON values (strings, numbers, booleans, lists, dicts), laid out as the "
+    "environment description documents; `env.observation_space.description` "
+    "summarizes the layout, and the same summary is in `env_spaces.json`. "
+    "`env.action_space` exposes `shape`, `low`, `high`, `dtype`, and `sample()`. The "
+    "environment description gives the episode's step limits."
+)
+_BB_OBS_JSON_DICT = (
+    "Observations are dicts, not numpy arrays: read them by key. The evaluation "
+    "harness passes the SAME dict to `GeneratedApproach` as `state`. To look at an "
+    "observation, call `env.render_state(state=obs)` in a test script; it returns the "
+    "path of a PNG, relative to your working directory."
+)
+# The neutral versions: the same facts, without the pointer to step limits (the
+# neutral prompt names none) and without the "in a test script" suggestion.
+_SPACES_JSON_DICT = (
+    "`env.observation_space` is not a vector space: observations are plain Python "
+    "dicts of JSON values (strings, numbers, booleans, lists, dicts), laid out as the "
+    "environment description documents; `env.observation_space.description` "
+    "summarizes the layout, and the same summary is in `env_spaces.json`. "
+    "`env.action_space` exposes `shape`, `low`, `high`, `dtype`, and `sample()`."
+)
+_NEUTRAL_OBS_JSON_DICT = (
+    "Observations are dicts, not numpy arrays. The evaluation harness passes the same "
+    "dict to `GeneratedApproach` as `state`. `env.render_state(state=obs)` renders an "
+    "observation as a PNG and returns its path, relative to your working directory."
+)
+
+
 def blackbox_interaction_spec(
-    *, object_centric: bool = False, set_state_note: str = "", strict: bool = False
+    *,
+    object_centric: bool = False,
+    set_state_note: str = "",
+    strict: bool = False,
+    dict_obs: bool = False,
 ) -> str:
     """The black-box ``env_client`` interaction spec.
 
     For a variable-count env the observation is an ``ObjectCentricState``, so the spec
     describes the object-centric client space and access (no ``devectorize`` / vector
-    layout) rather than a flat numpy observation. ``strict`` keeps the same spec but
-    drops the snapshot, primitives, and conversion helpers and adds the import
-    allowlist of the strict blackbox.
+    layout) rather than a flat numpy observation. ``dict_obs`` (a ``JSONDictSpace``)
+    describes a plain-dict observation instead, and takes precedence. ``strict`` keeps
+    the same spec but drops the snapshot, primitives, and conversion helpers and adds
+    the import allowlist of the strict blackbox.
     """
-    if object_centric:
+    if dict_obs:
+        get_state_comment = _BB_GET_STATE_COMMENT_JSON_DICT
+        space_metadata = _BB_SPACE_METADATA_JSON_DICT
+        obs_conversion = _BB_OBS_JSON_DICT
+    elif object_centric:
         get_state_comment = _BB_GET_STATE_COMMENT_OBJECT_CENTRIC
         space_metadata = _BB_SPACE_METADATA_OBJECT_CENTRIC
         obs_conversion = _BB_OBS_CONVERSION_OBJECT_CENTRIC_TEMPLATE.format(
@@ -310,11 +365,16 @@ _PER_INSTANCE_GOAL_TEMPLATE = (
 )
 
 # Eval-time wall-clock budget appended to the goal; {timeout} is the shared eval_timeout.
+# {advice} is _EVAL_SEARCH_ADVICE by default and empty when a run turns the advice
+# off (approach.search_advice_prompt=false); the time limit itself is always stated.
 _EVAL_BUDGET_CLAUSE = (
     "At evaluation time your program is given {timeout:g} seconds of wall-clock "
     "per instance; if it exceeds this budget it is stopped and the instance is "
-    "scored as a failure, so it must select actions efficiently rather than rely "
-    "on exhaustive search or slow planners."
+    "scored as a failure{advice}."
+)
+_EVAL_SEARCH_ADVICE = (
+    ", so it must select actions efficiently rather than rely "
+    "on exhaustive search or slow planners"
 )
 
 
@@ -338,19 +398,25 @@ def generalization_goal(
     *,
     per_instance_seed: int | None = None,
     per_instance_count: int | None = None,
+    search_advice: bool = True,
 ) -> str:
     """The goal + eval-budget statement placed at the top of the system prompt.
 
     Generalized runs (``per_instance_seed=None``) must solve any instance; a
     per-instance baseline names the single target instance instead. Both are then
-    told the per-instance wall-clock ``timeout`` enforced at evaluation.
+    told the per-instance wall-clock ``timeout`` enforced at evaluation, followed,
+    unless ``search_advice`` is off, by the advice to select actions efficiently
+    rather than by exhaustive search or slow planners.
     """
     goal = (
         _GENERALIZE_GOAL
         if per_instance_seed is None
         else per_instance_directive(per_instance_seed, per_instance_count)
     )
-    return f"{goal} {_EVAL_BUDGET_CLAUSE.format(timeout=timeout)}"
+    budget = _EVAL_BUDGET_CLAUSE.format(
+        timeout=timeout, advice=_EVAL_SEARCH_ADVICE if search_advice else ""
+    )
+    return f"{goal} {budget}"
 
 
 _SOURCE_OPENER = (
@@ -386,8 +452,8 @@ interpreter has all required packages installed. For example:
 # AgenticApproach (monolithic policy) fragments
 # ---------------------------------------------------------------------------
 
-# Approach-specific GeneratedApproach contract, filled into INTERFACE_SPEC_TEMPLATE.
-AGENTIC_CLASS_INTERFACE = """\
+# The GeneratedApproach code block, shared by the legacy and neutral interfaces.
+_AGENTIC_CLASS_CODE = """\
 ```python
 class GeneratedApproach:
     def __init__(self, action_space, observation_space, primitives):
@@ -401,7 +467,10 @@ class GeneratedApproach:
     def get_action(self, state):
         \"\"\"Return a valid action for the given state.\"\"\"
         ...
-```
+```"""
+
+# Approach-specific GeneratedApproach contract, filled into INTERFACE_SPEC_TEMPLATE.
+AGENTIC_CLASS_INTERFACE = _AGENTIC_CLASS_CODE + """
 
 The class can maintain internal state between calls (e.g., a computed plan). \
 The `reset` method is called at the start of each episode. The `get_action` \
@@ -840,6 +909,8 @@ def build_system_prompt(
     blackbox_strict: bool = False,
     per_instance_seed: int | None = None,
     per_instance_count: int | None = None,
+    dict_obs: bool = False,
+    search_advice: bool = True,
 ) -> str:
     """Compose a coding-agent system prompt from shared fragments.
 
@@ -848,12 +919,15 @@ def build_system_prompt(
     ``timeout``. Then the shared file-discipline and subagent fragments, the
     optional token-budget fragment (only when ``token_budget``), the backend
     suffix, and the optional MCP-tools fragments. ``object_centric`` drops the
-    flat-vector render mode.
+    flat-vector render mode; ``dict_obs`` replaces it with rendering observations
+    from test scripts. ``search_advice=False`` keeps the time limit but drops the
+    advice against exhaustive search and slow planners.
     """
     goal = generalization_goal(
         timeout,
         per_instance_seed=per_instance_seed,
         per_instance_count=per_instance_count,
+        search_advice=search_advice,
     )
     subagents = SYSTEM_SUBAGENTS_BLACKBOX if blackbox else SYSTEM_SUBAGENTS
     system_prompt = (
@@ -869,7 +943,9 @@ def build_system_prompt(
     elif backend_name == "claude":
         system_prompt += CLAUDE_PROMPT_SUFFIX
     if mcp_tools:
-        if object_centric:
+        if dict_obs:
+            system_prompt += MCP_TOOLS_SYSTEM_PROMPT_SUFFIX_JSON_DICT
+        elif object_centric:
             system_prompt += MCP_TOOLS_SYSTEM_PROMPT_SUFFIX_OBJECT_CENTRIC
         elif blackbox_strict:
             system_prompt += MCP_TOOLS_SYSTEM_PROMPT_SUFFIX_STRICT_BLACKBOX
@@ -914,6 +990,7 @@ def build_mcp_tool_lines(
     blackbox: bool,
     object_centric: bool = False,
     blackbox_strict: bool = False,
+    dict_obs: bool = False,
 ) -> str:
     """Return the MCP-tools section appended to the primitives description, or "" when
     no MCP tools are configured."""
@@ -924,6 +1001,7 @@ def build_mcp_tool_lines(
         blackbox=blackbox,
         object_centric=object_centric,
         strict_blackbox=blackbox_strict,
+        dict_obs=dict_obs,
     )
     lines = [
         "\n\nYou also have MCP tools for visual debugging (they do NOT "
@@ -961,13 +1039,15 @@ def build_agentic_prompt(
     per_instance_seed: int | None = None,
     object_centric: bool = False,
     blackbox_strict: bool = False,
+    dict_obs: bool = False,
 ) -> str:
     """Compose the monolithic-approach task prompt.
 
     The goal + eval budget are in the system prompt, not here; a
     ``per_instance_seed`` only adds the budget-stewardship note. ``object_centric``
-    selects the object-centric black-box interaction spec. With
-    ``per_instance_seed=None`` and ``object_centric=False`` the output is unchanged.
+    selects the object-centric black-box interaction spec, and ``dict_obs`` the
+    plain-dict one. With ``per_instance_seed=None`` and ``object_centric=False`` the
+    output is unchanged.
     """
     geometry_prompt = GEOMETRY_PROMPT if geometry else ""
     modular = MODULAR_CODE_PROMPT if modular_code else ""
@@ -984,6 +1064,7 @@ def build_agentic_prompt(
                 object_centric=object_centric,
                 set_state_note="",
                 strict=blackbox_strict,
+                dict_obs=dict_obs,
             ),
             geometry_prompt=geometry_prompt,
             interface_spec=interface_spec,
@@ -1074,3 +1155,264 @@ def build_cdl_prompt(
         interface_spec=interface_spec,
         behavior_implementation_prompt=behavior_impl_prompt,
     )
+
+
+# ---------------------------------------------------------------------------
+# Neutral prompt (strict blackbox, generalized runs only)
+# ---------------------------------------------------------------------------
+# A "vanilla" alternative to the prompts above, for studying what agents decide on
+# their own. It states the task, how an instance is scored, the interface, and the
+# sandbox as facts, and gives no advice on how to solve the task, how to work, how
+# long the program may run, how much to spend, or when to stop. The legacy prompts
+# above stay byte-identical so old-vs-neutral runs can be compared.
+
+NEUTRAL_GOAL = (
+    "You are writing a policy for a gymnasium environment, as a Python class in "
+    "`approach.py`. `approach.py` should be a general solution that works across "
+    "different instances of this environment, not only the instances you try. It "
+    "will be evaluated on new instances that you have not seen, which may differ "
+    "from the ones you see during development. An instance is solved when its "
+    "episode ends with `terminated=True` within the episode's step limit. Whatever "
+    "`approach.py` contains when the run ends is what gets evaluated."
+)
+
+# Single-sentence additions to the neutral prompt (Pareto-front study). Each run turns
+# on any subset; they are appended to the goal paragraph in this order, so a combined
+# version is exactly the sum of its single-addition versions. The time-limit sentence
+# is the legacy eval-budget clause without its efficiency advice, with "this budget"
+# changed to "this limit" so that "budget" is free for the model budget.
+NEUTRAL_TIME_LIMIT_TEMPLATE = (
+    "At evaluation time your program is given {seconds:g} seconds of wall-clock per "
+    "instance; if it exceeds this limit it is stopped and the instance is scored as "
+    "a failure."
+)
+NEUTRAL_SPEED_SENTENCE = (
+    "Your program should use little computation time to select each action."
+)
+
+
+def neutral_goal(*, time_limit_s: float | None = None, speed: bool = False) -> str:
+    """The neutral goal paragraph plus the additions a run turns on.
+
+    *time_limit_s* states that many seconds of wall-clock per instance (the number
+    told, which may be below the enforced ``eval_timeout``); *speed* adds the request
+    to use little computation time per action. With neither, it is ``NEUTRAL_GOAL``.
+    """
+    parts = [NEUTRAL_GOAL]
+    if time_limit_s is not None:
+        parts.append(NEUTRAL_TIME_LIMIT_TEMPLATE.format(seconds=time_limit_s))
+    if speed:
+        parts.append(NEUTRAL_SPEED_SENTENCE)
+    return " ".join(parts)
+
+
+_NEUTRAL_FILES = (
+    "Write all files to the current working directory using relative paths only. "
+)
+
+# Backend facts only (tool naming); the legacy suffixes' subagent advice is dropped.
+# The Codex CLI needs no note.
+_NEUTRAL_BACKEND_FACTS = {
+    "claude": (
+        "Tool names are case-sensitive: Bash, Read, Write, Edit, Glob, Grep, Task."
+    ),
+    "opencode": (
+        "Your tools use lowercase names: bash, read, write, edit, glob, grep, task."
+    ),
+}
+
+_NEUTRAL_OPENER = (
+    "You are writing an approach for an environment that you can only access as a "
+    "black box."
+)
+
+# The legacy strict note minus its leading space; the import rule minus its leading
+# blank line. Both are kept verbatim: they are the experiment's isolation controls.
+_NEUTRAL_SOURCE_NOTE = (
+    "The environment's source code is not available anywhere on this machine."
+    + _STRICT_BB_NOTE
+    + " A live environment server is running. Interact with it through "
+    "`env_client.py` in your working directory:"
+)
+
+_NEUTRAL_CLIENT_BLOCK = """\
+```python
+from env_client import make_env
+
+env = make_env()  # fresh environment instance per call
+obs, info = env.reset(seed=0)
+obs, reward, terminated, truncated, info = env.step(action)
+env.close()
+```"""
+
+_NEUTRAL_OBS_OBJECT_CENTRIC = (
+    "Observations are `ObjectCentricState` objects, not fixed-length arrays; the "
+    "number of objects varies between episodes. Read a state with "
+    "`get_objects(type)`, `get_object_names()`, `get_object_from_name(name)`, and "
+    "`get(obj, feature)`; iterate objects via `get_objects(...)`, not `for obj in "
+    "ocs`. The evaluation harness passes the same object-centric "
+    "`observation_space` to `GeneratedApproach`, and the `state` it receives is the "
+    "same `ObjectCentricState`."
+)
+
+_NEUTRAL_INDEPENDENT_ENVS = (
+    "Every `make_env()` call creates an independent environment instance."
+)
+
+_NEUTRAL_NO_ENV_CLIENT = (
+    "`approach.py` must not import `env_client`: it is evaluated against the real "
+    "environment by a separate harness that calls `reset(state, info)` and "
+    "`get_action(state)` directly."
+)
+
+_NEUTRAL_INTERFACE_LEAD = (
+    "Write `approach.py` containing a class `GeneratedApproach` with the following "
+    "interface:"
+)
+
+_NEUTRAL_LIFECYCLE = (
+    "`reset` is called at the start of each episode with the initial state and the "
+    "`info` from the environment's reset; `get_action` is called at each step and "
+    "must return a valid action."
+)
+
+# MCP tools as facts: each tool's signature and what it returns, plus the one
+# technical constraint. No workflow or delegation advice. render_policy's optional
+# max_steps (a render length, default 1000) is left out so the prompt names no step
+# number; the tool's own schema still lists it.
+_NEUTRAL_MCP_LEAD = "You also have MCP tools that render images:"
+_NEUTRAL_MCP_TOOLS_OBJECT_CENTRIC = {
+    "render_state": (
+        '`{name}(seed=42, object_count=None, label="")`: renders the state after '
+        "`env.reset(seed=seed)` as a PNG and returns its path."
+    ),
+    "render_policy": (
+        '`{name}(approach_dir=".", seed=42, max_frames=100, object_count=None)`: '
+        "runs one episode of `approach_dir/approach.py` from "
+        "`env.reset(seed=seed)` and saves its frames as PNGs; returns their paths."
+    ),
+}
+_NEUTRAL_MCP_TOOLS_VECTOR = {
+    "render_state": (
+        '`{name}(seed=42, state=None, label="")`: renders the state after '
+        "`env.reset(seed=seed)`, or the observation given as `state` (a flat list "
+        "of floats such as `obs.tolist()`), as a PNG and returns its path."
+    ),
+    "render_policy": (
+        '`{name}(approach_dir=".", seed=42, max_frames=100)`: runs '
+        "one episode of `approach_dir/approach.py` from `env.reset(seed=seed)` and "
+        "saves its frames as PNGs; returns their paths."
+    ),
+}
+_NEUTRAL_MCP_SUBAGENTS = (
+    "MCP tools can be called only by you directly, not from inside subagents."
+)
+
+
+# Sections of an environment description card that give advice rather than facts.
+# A variable-count card's "Generalization" section tells the agent to handle any
+# object count; the neutral prompt does not mention object counts.
+_NEUTRAL_DROPPED_DESCRIPTION_SECTIONS = ("Generalization",)
+
+
+def _drop_markdown_sections(text: str, headings: tuple[str, ...]) -> str:
+    """Remove each ``## <heading>`` section (up to the next ``## `` heading)."""
+    kept: list[str] = []
+    skipping = False
+    for line in text.splitlines(keepends=True):
+        if line.startswith("## "):
+            skipping = line[3:].strip() in headings
+        if not skipping:
+            kept.append(line)
+    return "".join(kept)
+
+
+def build_neutral_system_prompt(
+    *, backend_name: str, time_limit_s: float | None = None, speed: bool = False
+) -> str:
+    """The neutral system prompt: goal and scoring facts, files, version control.
+
+    By default it names no wall-clock or model budget and no stopping rule;
+    *time_limit_s* and *speed* append the study's single-sentence additions to the
+    goal paragraph (see :func:`neutral_goal`).
+    """
+    goal = neutral_goal(time_limit_s=time_limit_s, speed=speed)
+    parts = [goal, (_NEUTRAL_FILES + _VERSION_CONTROL).rstrip()]
+    if backend_name in _NEUTRAL_BACKEND_FACTS:
+        parts.append(_NEUTRAL_BACKEND_FACTS[backend_name])
+    return "\n\n".join(parts)
+
+
+def _neutral_mcp_tool_lines(
+    mcp_tools: tuple[str, ...], backend_name: str, vector_obs: bool
+) -> str:
+    """The neutral MCP paragraph, or "" when no MCP tools are configured.
+
+    Flat-vector observations get the signatures with a ``state`` argument; object-
+    centric and dict observations get the ones with ``object_count`` instead.
+    """
+    if not mcp_tools:
+        return ""
+    namer = (
+        mcp_tool_name_opencode if backend_name == "opencode" else mcp_tool_name_claude
+    )
+    templates = (
+        _NEUTRAL_MCP_TOOLS_VECTOR if vector_obs else _NEUTRAL_MCP_TOOLS_OBJECT_CENTRIC
+    )
+    lines = [_NEUTRAL_MCP_LEAD]
+    for tool in mcp_tools:
+        if tool in templates:
+            lines.append("- " + templates[tool].format(name=namer(tool)))
+    lines.append(_NEUTRAL_MCP_SUBAGENTS)
+    return "\n".join(lines)
+
+
+def build_neutral_task_prompt(
+    *,
+    python_executable: str,
+    object_centric: bool,
+    env_description: str | None = None,
+    mcp_tools: tuple[str, ...] = (),
+    backend_name: str = "claude",
+    dict_obs: bool = False,
+) -> str:
+    """The neutral strict-blackbox task prompt.
+
+    Keeps the strict sandbox facts (no source, no simulator libraries, the import
+    allowlist, the reset/step-only surface) and the interface; drops every instruction
+    about solution quality, testing, efficiency, or the object count. ``dict_obs`` (a
+    ``JSONDictSpace``, e.g. Virtual Tools) describes plain-dict observations and takes
+    precedence over ``object_centric``.
+    """
+    if dict_obs:
+        spaces, observations = _SPACES_JSON_DICT, _NEUTRAL_OBS_JSON_DICT
+    elif object_centric:
+        spaces, observations = _SPACES_OBJECT_CENTRIC, _NEUTRAL_OBS_OBJECT_CENTRIC
+    else:
+        spaces, observations = _SPACES_VECTOR, _STRICT_BB_OBS_VECTOR
+    parts = [_NEUTRAL_OPENER]
+    if env_description is not None:
+        description = _drop_markdown_sections(
+            env_description, _NEUTRAL_DROPPED_DESCRIPTION_SECTIONS
+        )
+        parts += ["The environment is described below.", description.strip()]
+    parts += [
+        _NEUTRAL_SOURCE_NOTE,
+        _NEUTRAL_CLIENT_BLOCK,
+        spaces,
+        _STRICT_BB_HELPERS,
+        observations,
+        _NEUTRAL_INDEPENDENT_ENVS,
+        _STRICT_BB_IMPORT_RULE.strip(),
+        _NEUTRAL_NO_ENV_CLIENT,
+        _NEUTRAL_INTERFACE_LEAD,
+        _AGENTIC_CLASS_CODE,
+        _NEUTRAL_LIFECYCLE,
+    ]
+    mcp_lines = _neutral_mcp_tool_lines(
+        mcp_tools, backend_name, vector_obs=not (object_centric or dict_obs)
+    )
+    if mcp_lines:
+        parts.append(mcp_lines)
+    parts.append(f"Run Python with `{python_executable}`.")
+    return "\n\n".join(parts) + "\n"

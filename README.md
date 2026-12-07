@@ -1,8 +1,10 @@
 # Coding Agents for Generalized Task and Motion Planning Problems
 
+> **This branch (`abstract-tree`)** adds an analyzer that measures how much agent-written policies plan by search. Start with the [branch guide](README-abstract-tree.md).
+
 ![workflow](https://github.com/tomsilver/robocode/actions/workflows/ci.yml/badge.svg)
 
-[Project website and videos](https://agenticgentamp.github.io/) · [Paper](https://agenticgentamp.github.io/assets/paper.pdf) · [Code](https://github.com/tomsilver/robocode)
+[Project website and videos](https://agenticgentamp.github.io/) · [Paper](https://agenticgentamp.github.io/assets/paper.pdf) · [Code](https://github.com/tomsilver/robocode) · [Dataset](https://huggingface.co/datasets/prpl-group/agentic-gentamp-runs)
 
 RoboCode is the experiment code for **AgenticGenPlan**, our study of coding agents for generalized task and motion planning (TAMP). Given a task description and simulator access, an agent probes the environment, writes and tests Python, and returns one program that solves new instances of the task. We freeze that program and evaluate it without further LLM calls.
 
@@ -252,6 +254,7 @@ Hydra writes runs beneath `outputs/` or `multirun/` unless overridden. Keep the 
 | `sandbox/best_score.json`, `final_score.json` | LLMGenPlan's selected-best and literal-final generation indices |
 | `results.json` | Per-episode outcomes, solve rate, timeouts/crashes, determinism-check agreement, count summaries, and available generation cost/usage |
 | `env_description.md` | Environment description supplied to the approach |
+| `env_server.log`, `env_server_usage.json` | Black-box runs: the env server's log, and the agent's requests to it by command (also in `results.json` as `gen_env_steps`, `gen_env_resets`, ...) |
 
 ```bash
 python experiments/analyze_results.py multirun/
@@ -259,6 +262,61 @@ python -m experiments.results_viewer --root outputs/ --port 8000
 ```
 
 Open `http://localhost:8000` for the viewer. `render_videos=true` saves rollout videos. `approach.telemetry=true` records synthesis environment interactions (source-access telemetry requires a registered environment class). `record_approach_history=true` replays sandbox Git snapshots for inspection; it is not the 100-instance paper evaluation of each historical program. `determinism_check_num_episodes` (default 10, 0 to disable) replays that many eval episodes twice and records the agreement rate, so a generated policy that budgets its search on wall clock is visible in the run rather than during analysis. See [advanced operations](docs/advanced-operations.md).
+
+### Performance–runtime and Pareto analysis
+
+Pass any completed run folders or campaign folders to the analysis command. It
+recursively reads saved `results.json` and Hydra metadata, without loading policies,
+starting Docker, or reevaluating episodes. For the four prompt campaigns:
+
+```bash
+.venv/bin/python experiments/reward_vs_runtime.py \
+  multirun/pareto-r1-packing3d_generalized \
+  multirun/pareto-r1-shelf3d_generalized \
+  multirun/pareto-r1-pushpullhook2d \
+  multirun/pareto-r1-rovers_generalized \
+  --group-by prompt --out outputs/pareto-r1-tradeoff
+```
+
+Grouping comes from saved configuration, not campaign names. `--group-by prompt`
+recognizes `N`, `N_L`, `N_S`, `N_LS`, and legacy prompts. The default
+`--group-by model-prompt` keeps models/efforts and prompt variants separate;
+`model` and `folder` are also available. For arbitrary conditions, assign names
+explicitly, with one or more input folders per group:
+
+```bash
+.venv/bin/python experiments/reward_vs_runtime.py \
+  --group baseline /path/to/baseline-runs \
+  --group intervention /path/to/intervention-runs \
+  --subset all --out outputs/custom-tradeoff
+```
+
+The default `--subset auto` uses **held-out object counts/levels** when recorded,
+and all evaluation episodes for fixed-count tasks such as PushPullHook2D.
+`--subset all` reproduces the overall evaluation means; `--subset held-out`
+restricts the report to runs with an identifiable held-out split. Both axes use
+the same selected episodes. Retain `.hydra/` and, when present, `development.json`
+with the results. Files without per-episode outcomes cannot supply Pareto data.
+
+The report contains `pareto_episode.png`, `pareto_decision.png`, `cap_curves.png`,
+`summary.md`, and CSVs for individual runs, group statistics, time-budget curves,
+and exploratory correlations. Dots represent policies, diamonds represent group
+means, and dashed lines join nondominated group means. CSVs also flag individual
+policy frontiers and include development costs, times, and input paths. Means give
+each generated policy equal weight; standard deviations describe seed variation.
+These empirical frontiers do not establish statistically significant differences.
+
+Folder mode uses **raw policy times**: compare runs evaluated on equivalent
+hardware/load. Cap curves apply stricter budgets to saved episode times; they do
+not predict results beyond the original evaluation cutoff. Override budgets with
+`--caps 0.01 0.1 1 10 60`. Overlapping input paths are deduplicated; sandbox copies,
+evaluation attempts, and `_failed` folders are excluded. Incomplete runs are
+reported and skipped unless `--include-incomplete` is supplied. Missing timings
+remain unavailable rather than being interpreted as fast policies.
+
+Without input folders, `reward_vs_runtime.py` retains the older cache-based study
+and its machine-speed correction. Folder mode defaults to `outputs/pareto-analysis`
+and never adds cache runs automatically.
 
 ### Reevaluating a frozen program
 
@@ -276,6 +334,75 @@ python experiments/run_experiment.py \
 ```
 
 For LLMGenPlan, use `approach=llm_genplan approach/completion=cli_opus5` with its original run's `load_dir`; do not pass the agentic black-box flags. Final policy scoring runs on the host. Strict import checks enforce the allowed dependencies but are not hostile-code containment.
+
+### Developing on a laptop and evaluating later
+
+The default `mode=all` still develops and evaluates in one command. For new
+generalized `approach=agentic` runs, add `mode=develop` to stop successfully after
+Docker development. The generated policy is not imported or executed on the host
+at this stage. Other approaches keep their existing full-run lifecycle; they do
+not support development-only checkpoints.
+
+For the four neutral prompt variants (`N`, `N_L`, `N_S`, `N_LS`), this starts five
+replicates per variant in each of four environments, with at most four development
+jobs running concurrently:
+
+```bash
+for task_env in packing3d_generalized shelf3d_generalized pushpullhook2d rovers_generalized; do
+  MODE=develop ENV="$task_env" P=4 bash experiments/pareto_queue.sh || break
+done
+```
+
+Packing3D, Shelf3D and PushPullHook2D are KinDER tasks; Rovers is PDDL-derived.
+These commands produce 80 development runs. Set `SEEDS="42"` for one replicate
+per variant and environment instead. The queue defaults to `mode=all` when `MODE`
+is omitted. `EVAL_SEED`, `NUM_EVAL_TASKS`, `SEEDS`, `VERSIONS`, `OUT`, and `PYTHON`
+can be set as environment variables; `DRY_RUN=1` previews commands.
+
+Each successful development run saves `development.json` beside `sandbox/`.
+It contains the resolved experiment configuration, exact evaluation seeds/counts
+and step limits, generation cost/metrics, environment-server usage, runtime-file
+hashes, and development-host provenance. It is experimenter-only and is never
+placed inside the agent's sandbox. No `results.json` is written until evaluation.
+
+Copy the **whole run/campaign folders**, including hidden files, to the cluster.
+Use the same repository and submodule versions, and install its ordinary host
+dependencies. Evaluation needs neither Docker/Apptainer nor agent credentials:
+
+```bash
+python experiments/evaluate_runs.py \
+  multirun/pareto-r1-packing3d_generalized \
+  multirun/pareto-r1-shelf3d_generalized \
+  multirun/pareto-r1-pushpullhook2d \
+  multirun/pareto-r1-rovers_generalized
+```
+
+The evaluator discovers checkpoints and runs them sequentially. A single
+`replicate_<seed>` directory works too. It reads settings from the checkpoint,
+rebinds host paths, checks that the original policy files and evaluation schedule
+are unchanged, and uses the same scoring and determinism checks as `mode=all`.
+The final `results.json` combines the original development metrics with the new
+evaluation results **in the original run folder**; `.hydra/` is preserved.
+
+Both immediate and deferred checkpoint evaluations use a fresh copy under
+`evaluation/attempt-*/sandbox/`, so native builds and policy-written caches do not
+modify the frozen `sandbox/`. Module/constructor random draws are seeded with
+`replicate_seed` on both routes. Each attempt records host/code/package provenance;
+`evaluation.log` records deferred runs. `run_status.json` distinguishes development
+completion, evaluation in progress, evaluation failure, and evaluation completion.
+
+Rerunning the evaluator skips existing `results.json` files. Use `--overwrite` to
+reevaluate them (for example, to move every comparison to the cluster). An
+interrupted attempt restarts the complete evaluation suite with a fresh policy
+copy, preserving development and earlier attempts. The queue also recognizes
+`development.json`: `MODE=develop` skips it, while `MODE=all` finishes evaluation
+without regenerating the policy. `MODE=evaluate P=1` evaluates only existing
+checkpoints. Failures give a nonzero exit status.
+
+The split preserves the evaluation protocol, not identical timings across machines.
+Compare all prompt variants on the same evaluation hardware and resource settings.
+Existing runs made before this feature can still use `approach.load_dir` as above;
+the checkpoint evaluator requires `development.json`.
 
 ### One-shot from LLMGenPlan
 

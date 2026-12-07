@@ -10,3 +10,6 @@ count_object_prefix: obstruction
 design_counts: [1, 3, 5, 10]
 eval_counts: [1, 3, 5, 10, 15, 20, 25]
 bilevel_env_name: clutteredretrieval2d
+# true: while the agent develops, refuse every object count outside design_counts
+# (strict black box only; see VariableCountEnv.restrict_to_synthesis)
+hold_out_from_synthesis: false

@@ -14,6 +14,7 @@ class that does both) is deliberate, so the generalized baseline cannot be broke
 by changes to the per-instance path.
 """
 
+import json
 import logging
 import sys
 from collections.abc import Callable
@@ -40,6 +41,8 @@ from robocode.utils.env_server import (
     write_env_spaces,
 )
 from robocode.utils.episode import load_generated_approach
+from robocode.utils.json_dict_space import JSONDictSpace
+from robocode.utils.native_binaries import list_set_aside_native_binaries
 from robocode.utils.rate_limit import run_with_rate_limit_retry
 from robocode.utils.sandbox import SandboxConfig
 from robocode.utils.sandbox_types import (
@@ -50,8 +53,20 @@ from robocode.utils.sandbox_types import (
 
 logger = logging.getLogger(__name__)
 
+PROMPT_STYLES = ("legacy", "neutral")
+# The neutral prompt names no runtime limit, so evaluation should only stop
+# programs that hang: a cutoff below this is a hidden budget the agent never heard.
+NEUTRAL_MIN_EVAL_TIMEOUT_S = 600.0
+
 _ObsType = TypeVar("_ObsType")
 _ActType = TypeVar("_ActType")
+
+
+def _holds_out_from_synthesis(env_cfg: str | None) -> bool:
+    """Whether the env config asks to keep held-out instances from the agent."""
+    if env_cfg is None:
+        return False
+    return bool(json.loads(env_cfg).get("hold_out_from_synthesis", False))
 
 
 class GeneratedProgramApproach(BaseApproach[_ObsType, _ActType]):
@@ -74,6 +89,7 @@ class GeneratedProgramApproach(BaseApproach[_ObsType, _ActType]):
         geometry_prompt: bool = False,
         modular_code_prompt: bool = False,
         token_budget_prompt: bool = False,
+        search_advice_prompt: bool = True,
         mcp_tools: tuple[str, ...] = (),
         max_output_tokens: int = 16384,
         autocompact_pct: int = 80,
@@ -83,6 +99,9 @@ class GeneratedProgramApproach(BaseApproach[_ObsType, _ActType]):
         env_cfg: str | None = None,
         max_steps: int | None = None,
         eval_timeout: float = 30.0,
+        prompt_style: str = "legacy",
+        neutral_time_limit_s: float | None = None,
+        neutral_speed_prompt: bool = False,
         **kwargs: Any,
     ) -> None:
         super().__init__(
@@ -106,6 +125,7 @@ class GeneratedProgramApproach(BaseApproach[_ObsType, _ActType]):
         self._geometry_prompt = geometry_prompt
         self._modular_code_prompt = modular_code_prompt
         self._token_budget_prompt = token_budget_prompt
+        self._search_advice_prompt = search_advice_prompt
         self._mcp_tools = mcp_tools
         self._max_output_tokens = max_output_tokens
         self._autocompact_pct = autocompact_pct
@@ -115,6 +135,9 @@ class GeneratedProgramApproach(BaseApproach[_ObsType, _ActType]):
         # A variable-count env hands the program an ObjectCentricState (not a vector);
         # the prompt then documents the object-centric API instead of vector/devectorize.
         self._object_centric = isinstance(observation_space, ObjectCentricStateSpace)
+        # A plain-dict observation (e.g. Virtual Tools); the prompt then documents it
+        # as a dict laid out by the env description, rendered via env.render_state.
+        self._dict_obs = isinstance(observation_space, JSONDictSpace)
         self._env_cfg = env_cfg
         self._max_steps = max_steps
         self._eval_timeout = eval_timeout
@@ -141,11 +164,78 @@ class GeneratedProgramApproach(BaseApproach[_ObsType, _ActType]):
                 raise ValueError(
                     "blackbox_strict exposes no primitives; configure primitives=[]"
                 )
-            if self._model.split("/", 1)[0] in ("ollama", "vllm"):
+            # Docker's strict firewall admits the local model server's port
+            # (ROBOCODE_FIREWALL_MODEL_PORT); Apptainer's broker has no route.
+            if (
+                self._model.split("/", 1)[0] in ("ollama", "vllm")
+                and self._container_backend == "apptainer"
+            ):
                 raise ValueError(
-                    "blackbox_strict does not expose host-side model servers"
+                    "blackbox_strict on apptainer does not expose host-side model "
+                    "servers; use container_backend=docker"
+                )
+        # Held-out instances can be kept from the agent only where every instance it
+        # reaches comes from the host env server, i.e. strict black box. Elsewhere it
+        # can build the env from source, or reach the server's env object (getattr/call)
+        # and lift the check, so a run would claim a hold-out it did not have.
+        if _holds_out_from_synthesis(env_cfg) and not blackbox_strict:
+            raise ValueError(
+                "hold_out_from_synthesis is enforced only in strict black box; set "
+                "blackbox=true blackbox_strict=true, or set the environment's "
+                "hold_out_from_synthesis=false"
+            )
+        if prompt_style not in PROMPT_STYLES:
+            raise ValueError(
+                f"prompt_style must be one of {PROMPT_STYLES}, got {prompt_style!r}"
+            )
+        self._neutral = prompt_style == "neutral"
+        self._neutral_time_limit_s = neutral_time_limit_s
+        self._neutral_speed_prompt = neutral_speed_prompt
+        if not self._neutral and (
+            neutral_time_limit_s is not None or neutral_speed_prompt
+        ):
+            raise ValueError(
+                "neutral_time_limit_s and neutral_speed_prompt add sentences to "
+                "prompt_style=neutral only; the legacy prompt has its own time limit"
+            )
+        if neutral_time_limit_s is not None:
+            if neutral_time_limit_s <= 0:
+                raise ValueError(
+                    f"neutral_time_limit_s must be positive, got {neutral_time_limit_s}"
+                )
+            if neutral_time_limit_s > eval_timeout:
+                raise ValueError(
+                    f"neutral_time_limit_s={neutral_time_limit_s:g} states more time "
+                    f"than evaluation allows (eval_timeout={eval_timeout:g})"
+                )
+        if self._neutral:
+            if not blackbox_strict:
+                raise ValueError(
+                    "prompt_style=neutral is defined for the strict blackbox only; "
+                    "set blackbox=true blackbox_strict=true"
+                )
+            if self.per_instance:
+                raise ValueError(
+                    "prompt_style=neutral is defined for generalized runs only, not "
+                    "per-instance runs"
+                )
+            if max_steps is None:
+                raise ValueError("prompt_style=neutral requires max_steps")
+            if (
+                neutral_time_limit_s is None
+                and eval_timeout < NEUTRAL_MIN_EVAL_TIMEOUT_S
+            ):
+                logger.warning(
+                    "prompt_style=neutral states no runtime limit, but eval_timeout=%s "
+                    "s stops programs early; the neutral protocol uses eval_timeout=%g "
+                    "as a safety cap only.",
+                    eval_timeout,
+                    NEUTRAL_MIN_EVAL_TIMEOUT_S,
                 )
         self._generated: Any = None
+        # Native binaries moved out of the sandbox before scoring because the host
+        # cannot load them (see robocode.utils.native_binaries); None until loaded.
+        self.set_aside_native_binaries: list[str] | None = None
         self.total_cost_usd: float | None = None
         self.generation_metrics: GenerationMetrics | None = None
 
@@ -163,7 +253,10 @@ class GeneratedProgramApproach(BaseApproach[_ObsType, _ActType]):
         system prompt's goal so the agent develops against the same instance it is
         scored on, and add a budget-stewardship note to the task prompt. If we have an
         env description it is inlined; otherwise the agent is asked to read source files.
+        ``prompt_style=neutral`` swaps in the fact-only strict-blackbox prompts.
         """
+        if self._neutral:
+            return self._build_neutral_prompts(per_instance_seed)
         primitives_desc = format_primitives_description(
             list(self._primitives),
             blackbox=self._blackbox,
@@ -175,6 +268,7 @@ class GeneratedProgramApproach(BaseApproach[_ObsType, _ActType]):
             blackbox=self._blackbox,
             object_centric=self._object_centric,
             blackbox_strict=self._blackbox_strict,
+            dict_obs=self._dict_obs,
         )
 
         python_exe = (
@@ -205,6 +299,7 @@ class GeneratedProgramApproach(BaseApproach[_ObsType, _ActType]):
             per_instance_seed=per_instance_seed,
             object_centric=self._object_centric,
             blackbox_strict=self._blackbox_strict,
+            dict_obs=self._dict_obs,
         )
 
         system_prompt = prompts.build_system_prompt(
@@ -222,11 +317,39 @@ class GeneratedProgramApproach(BaseApproach[_ObsType, _ActType]):
             blackbox_strict=self._blackbox_strict,
             per_instance_seed=per_instance_seed,
             per_instance_count=per_instance_count,
+            dict_obs=self._dict_obs,
+            search_advice=self._search_advice_prompt,
         )
         init_files: dict[str, Path] = {}
         if self._blackbox:
             init_files["env_client.py"] = ENV_CLIENT_SRC
         return prompt, system_prompt, init_files
+
+    def _build_neutral_prompts(
+        self, per_instance_seed: int | None
+    ) -> tuple[str, str, dict[str, Path]]:
+        """The neutral (task prompt, system prompt, init files) for one run."""
+        assert per_instance_seed is None  # per-instance runs rejected in __init__
+        env_description: str | None = None
+        if self._env_description_path is not None:
+            env_description = Path(self._env_description_path).read_text(
+                encoding="utf-8"
+            )
+        backend_name = self._backend_cfg["backend"]
+        prompt = prompts.build_neutral_task_prompt(
+            python_executable=container_python(self._blackbox_strict),
+            object_centric=self._object_centric,
+            env_description=env_description,
+            mcp_tools=self._mcp_tools,
+            backend_name=backend_name,
+            dict_obs=self._dict_obs,
+        )
+        system_prompt = prompts.build_neutral_system_prompt(
+            backend_name=backend_name,
+            time_limit_s=self._neutral_time_limit_s,
+            speed=self._neutral_speed_prompt,
+        )
+        return prompt, system_prompt, {"env_client.py": ENV_CLIENT_SRC}
 
     def _run_sandbox(
         self,
@@ -266,6 +389,7 @@ class GeneratedProgramApproach(BaseApproach[_ObsType, _ActType]):
                 blackbox=self._blackbox,
                 telemetry=self._telemetry,
                 blackbox_strict=self._blackbox_strict,
+                neutral_prompt=self._neutral,
             )
             sandbox_logger = logging.getLogger("robocode.utils.docker_sandbox")
         elif self._container_backend == "apptainer":
@@ -286,6 +410,7 @@ class GeneratedProgramApproach(BaseApproach[_ObsType, _ActType]):
                 blackbox=self._blackbox,
                 telemetry=self._telemetry,
                 blackbox_strict=self._blackbox_strict,
+                neutral_prompt=self._neutral,
             )
             sandbox_logger = logging.getLogger("robocode.utils.apptainer_sandbox")
         else:
@@ -304,6 +429,7 @@ class GeneratedProgramApproach(BaseApproach[_ObsType, _ActType]):
                 autocompact_pct=self._autocompact_pct,
                 blackbox=self._blackbox,
                 telemetry=self._telemetry,
+                neutral_prompt=self._neutral,
             )
             sandbox_logger = logging.getLogger("robocode.utils.sandbox")
 
@@ -324,6 +450,8 @@ class GeneratedProgramApproach(BaseApproach[_ObsType, _ActType]):
                             sandbox_dir,
                             telemetry=self._telemetry,
                             strict=self._blackbox_strict,
+                            # Neutral: episodes stop at the eval step limit.
+                            step_limit=self._max_steps if self._neutral else None,
                         )
                     )
                     write_env_spaces(
@@ -333,7 +461,9 @@ class GeneratedProgramApproach(BaseApproach[_ObsType, _ActType]):
                         token=token,
                         observation_space=self._state_space,
                         action_space=self._action_space,
-                        max_steps=self._max_steps,
+                        # Neutral: no step-limit number is given; the env server
+                        # truncates each episode at its real limit instead.
+                        max_steps=None if self._neutral else self._max_steps,
                         primitives_manifest=blackbox_primitive_manifest(
                             list(self._primitives)
                         ),
@@ -361,6 +491,7 @@ class GeneratedProgramApproach(BaseApproach[_ObsType, _ActType]):
             self._primitives,
             strict_imports=self._blackbox_strict,
         )
+        self.set_aside_native_binaries = list_set_aside_native_binaries(path.parent)
 
     def reset(self, state: _ObsType, info: dict[str, Any]) -> None:
         """Start a new episode."""

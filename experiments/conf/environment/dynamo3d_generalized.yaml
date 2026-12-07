@@ -10,3 +10,6 @@ constant_object_env_kwargs:
   scene_bg: false
 base_steps: 400
 steps_per_object: 400
+# true: while the agent develops, refuse every object count outside design_counts
+# (strict black box only; see VariableCountEnv.restrict_to_synthesis)
+hold_out_from_synthesis: false
