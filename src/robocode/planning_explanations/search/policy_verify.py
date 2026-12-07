@@ -640,6 +640,11 @@ def _frame_index(run: RunRecord, visit: int) -> int:
 
 
 def _close(a, b, tolerance: float = 1e-9) -> bool:
+    """Equal up to `tolerance`: two priorities, each a number or a tuple."""
+    if not isinstance(a, tuple) or not isinstance(b, tuple):
+        if isinstance(a, tuple) or isinstance(b, tuple):
+            return False
+        return abs(a - b) <= tolerance
     return len(a) == len(b) and all(abs(x - y) <= tolerance for x, y in zip(a, b))
 
 

@@ -52,13 +52,16 @@ from typing import Any
 import numpy as np
 
 from .policy_runner import TREE_COLUMNS, RunRecord
-from .selectors import parse
+from .selectors import path_steps
 
 RRT_GRAMMAR = "sampling-tree-v1"
 DIMENSIONS = TREE_COLUMNS  # numbers per point: positions, poses, configurations
-# A box step limit (each dimension on its own), or a round one: one length,
-# measured in each dimension's own unit (an ellipse; equal radii: a plain length).
-NORMS = ("max", "round")
+# A box step limit (each dimension on its own); a round one: one length,
+# measured in each dimension's own unit (an ellipse; equal radii: a plain length);
+# or groups: a plain length per group of dimensions, the longest one counting
+# (`max(hypot(dx, dy) / 0.2, |dθ| / 0.6)`).
+NORMS = ("max", "round", "groups")
+PARTITION_DIMENSIONS = 4  # grouped step limits are tried up to this many numbers
 TURNS = ("alternate", "first")  # two trees: swap roles every pass, or never
 ENDINGS = ("exit", "return")
 ERRORS = (ValueError, KeyError, TypeError, IndexError, AttributeError)
@@ -188,15 +191,28 @@ def walk(values: dict) -> dict:
     return found
 
 
+def check_path(path: str) -> None:
+    """A mapped path: a local, literal subscripts and attribute names
+    (`trees[0].q`), optionally `@k`, the k-th value the variable took in the
+    pass (`target@0`). ValueError otherwise."""
+    base, at, index = path.partition("@")
+    if at and not index.isdigit():
+        raise ValueError("A pass value is named by a whole number")
+    path_steps(base)
+
+
 def read(values: dict, path: str):
     """The value at a literal path; tuples may be entered, unlike edit selectors.
-    Recorded numpy arrays are keyed by their whole path (`ts[0]`)."""
+    What only the RRT reader records (numpy arrays, what the policy's own
+    objects hold, a variable's earlier values) is keyed by its whole path."""
     if path in values:
         return values[path]
-    name, keys = parse(path)
+    name, steps = path_steps(path)
     value = values[name]
-    for key in keys:
-        if type(value) is dict or (type(value) in (list, tuple) and type(key) is int):
+    for step, key in steps:
+        if step == "item" and (
+            type(value) is dict or (type(value) in (list, tuple) and type(key) is int)
+        ):
             value = value[key]
         else:
             raise ValueError("Paths enter lists, tuples and dictionaries only")
@@ -211,6 +227,8 @@ class RrtSpec:
     choice (the first is 1). `caps` are the step limit per dimension: a box's
     half-widths, or a round limit's radii. `wrap` lists the angle dimensions,
     whose differences go the short way round; `wrap_new` wraps new angles too.
+    With the `groups` norm, `groups` splits the dimensions, and each group's
+    plain length is limited by its dimensions' (equal) caps.
     With `partial`, a step the policy's collision check cuts keeps the part of
     the way that was free: the new node may stop short, on the straight way to
     where the full step lands. How far it got is read from the run, like
@@ -225,6 +243,7 @@ class RrtSpec:
     caps: tuple[float, ...]
     wrap_new: bool = False
     partial: bool = False
+    groups: tuple[tuple[int, ...], ...] = ()
 
     def __post_init__(self):
         size = len(self.weights)
@@ -242,6 +261,13 @@ class RrtSpec:
             raise ValueError("Wrapped dimensions are dimensions")
         if self.wrap_new and not self.wrap:
             raise ValueError("Only wrapped dimensions can be wrapped back")
+        if (self.norm == "groups") != bool(self.groups):
+            raise ValueError("A grouped step limit names its groups")
+        if self.groups:
+            if sorted(j for g in self.groups for j in g) != list(range(size)):
+                raise ValueError("Groups split the dimensions")
+            if any(len({self.caps[j] for j in g}) != 1 for g in self.groups):
+                raise ValueError("A group has one step limit")
 
 
 @dataclass(frozen=True)
@@ -265,7 +291,7 @@ class RrtMapping:
         if len(set(paths)) != len(paths):
             raise ValueError("Every mapped path is distinct")
         for path in paths:
-            parse(path)
+            check_path(path)
 
     @property
     def slots(self) -> tuple[tuple[str, str, str], ...]:
@@ -304,10 +330,32 @@ def rrt_from_data(data: dict) -> RrtExplanation:
     spec = dict(data["spec"])
     for key in ("weights", "wrap", "caps"):
         spec[key] = tuple(spec[key])
+    spec["groups"] = tuple(tuple(g) for g in spec.get("groups", ()))
     mapping = dict(data["mapping"])
     for key in ("nodes", "parents", "counts"):
         mapping[key] = tuple(mapping.get(key, ()))
     return RrtExplanation(RrtSpec(**spec), RrtMapping(**mapping))
+
+
+def limit_ratios(steps, caps, spec) -> np.ndarray:
+    """How many step limits long each step (a row of differences) is, under a
+    spec's norm and groups (or any object with `norm` and `groups`)."""
+    scaled = np.abs(np.asarray(steps, dtype=float)) / np.asarray(caps, dtype=float)
+    if spec.norm == "max":
+        return np.max(scaled, axis=1)
+    if spec.norm == "round":
+        return np.sqrt(np.sum(scaled**2, axis=1))
+    return np.max(
+        [np.sqrt(np.sum(scaled[:, list(g)] ** 2, axis=1)) for g in spec.groups], axis=0
+    )
+
+
+@dataclass(frozen=True)
+class _Limit:
+    """A step limit's shape, for `limit_ratios` before a spec exists."""
+
+    norm: str
+    groups: tuple[tuple[int, ...], ...] = ()
 
 
 class RrtReplay:
@@ -361,9 +409,7 @@ class RrtReplay:
 
     def steps(self, step: np.ndarray) -> float:
         """How many step limits long `step` is (a wrapped difference)."""
-        if self.spec.norm == "max":
-            return float(np.max(np.abs(step) / self.caps))
-        return math.sqrt(float(np.sum((step / self.caps) ** 2)))
+        return float(limit_ratios(step[None], self.caps, self.spec)[0])
 
     def extend(self, tree: int, target: np.ndarray) -> tuple[int, np.ndarray, float]:
         """The node nearest the target, one bounded step from it toward it, and
@@ -1160,17 +1206,59 @@ def _within(steps: np.ndarray, radii, on: np.ndarray) -> bool:
     )
 
 
-def _shortened(cut: list[np.ndarray], caps, norm: str) -> bool:
+def _shortened(cut: list[np.ndarray], caps, limit) -> bool:
     """Some step stopped short of both its target and the step limit: a
     collision cut it, and the policy kept the free part."""
     if not cut or caps is None or min(caps) <= 0:
         return False
-    steps = np.abs(np.array(cut)) / np.asarray(caps, dtype=float)
-    if norm == "max":
-        reach = np.max(steps, axis=1)
-    else:
-        reach = np.sqrt(np.sum(steps**2, axis=1))
-    return bool(np.any(reach < 1.0 - REACH))
+    return bool(np.any(limit_ratios(np.array(cut), caps, limit) < 1.0 - REACH))
+
+
+def _partitions(items: list) -> Iterator[list[list]]:
+    """Every way to split `items` into groups."""
+    if not items:
+        yield []
+        return
+    first, rest = items[0], items[1:]
+    for smaller in _partitions(rest):
+        for i, group in enumerate(smaller):
+            yield smaller[:i] + [[first, *group]] + smaller[i + 1 :]
+        yield [[first], *smaller]
+
+
+def _grouped(cut: list[np.ndarray], moves: np.ndarray) -> list[tuple]:
+    """Grouped step limits that fit: (groups, caps, some step cut short).
+
+    Each group of dimensions has one plain length, and a step is as many
+    limits long as its longest group. Box (every dimension alone) and one
+    plain length are the two extremes, fitted elsewhere; every grouping in
+    between is tried for points of up to PARTITION_DIMENSIONS numbers. A
+    group's limit is its longest observed step. Kept: groupings under which
+    the steps that stopped short of their target end on the limit at least as
+    often as inside it (inside: a collision cut them).
+    """
+    size = moves.shape[1]
+    if size > PARTITION_DIMENSIONS or not cut:
+        return []
+    steps = np.abs(np.array(cut))
+    found = []
+    for partition in _partitions(list(range(size))):
+        if len(partition) in (1, size):
+            continue
+        groups = tuple(sorted(tuple(sorted(g)) for g in partition))
+        caps = [0.0] * size
+        for group in groups:
+            length = _snap(float(np.max(np.linalg.norm(moves[:, group], axis=1))))
+            for j in group:
+                caps[j] = length
+        if min(caps) <= 0:
+            continue
+        ratios = limit_ratios(steps, caps, _Limit("groups", groups))
+        on = int(np.sum(np.abs(ratios - 1.0) <= REACH))
+        inside = int(np.sum(ratios < 1.0 - REACH))
+        if on and inside <= on:
+            found.append((groups, tuple(caps), bool(inside)))
+    return found
 
 
 def fit_rrt(role: dict, runs: list[RunRecord], notes: dict | None = None) -> list[dict]:
@@ -1205,13 +1293,19 @@ def fit_rrt(role: dict, runs: list[RunRecord], notes: dict | None = None) -> lis
             "max": tuple(_snap(float(c)) for c in moves.max(axis=0)),
             "round": _radii(cut, moves),
         }
+        limits = [
+            (norm, (), caps[norm], _shortened(cut, caps[norm], _Limit(norm)))
+            for norm in ("max", "round")
+            if caps[norm] is not None
+        ]
+        limits += [("groups", g, c, short) for g, c, short in _grouped(cut, moves)]
         for weights, ranges in candidates:
             fits.append(
                 {
                     "wrap": wrap,
                     "weights": weights,
                     "caps": caps,
-                    "shortened": {n: _shortened(cut, caps[n], n) for n in NORMS},
+                    "limits": limits,
                     "steps": len(steps),
                     "weight_ranges": ranges,
                 }
@@ -1237,9 +1331,14 @@ def fewest_read(found: list[tuple[RrtExplanation, list[dict]]]) -> list:
     """Of explanations supported on every run (with their comparisons), those
     that read the fewest step lengths from the runs: a step a collision kept
     short is accepted, not predicted. Among equals, those that allow no such
-    step at all."""
+    step at all, and then those whose target is a variable's value at the
+    checkpoint rather than an earlier value in the pass (`q` over `q@0`)."""
     keys = [
-        (sum(r["features"]["shortened_steps"] for r in results), e.spec.partial)
+        (
+            sum(r["features"]["shortened_steps"] for r in results),
+            e.spec.partial,
+            "@" in e.mapping.target,
+        )
         for e, results in found
     ]
     fewest = min(keys, default=None)
@@ -1264,14 +1363,13 @@ def rrt_proposals(
             counts if any(counts) else (),
         )
         for fit in fit_rrt(role, runs, notes):
-            for norm in NORMS:
-                caps = fit["caps"][norm]
-                if caps is None or any(c <= 0 for c in caps):
+            for norm, groups, caps, shortened in fit["limits"]:
+                if any(c <= 0 for c in caps):
                     continue
                 options = product(
                     (False, True) if fit["wrap"] else (False,),
                     TURNS if trees == 2 else ("first",),
-                    (False, True) if fit["shortened"][norm] else (False,),
+                    (False, True) if shortened else (False,),
                 )
                 for wrap_new, turns, keeps_free_part in options:
                     explanation = RrtExplanation(
@@ -1284,6 +1382,7 @@ def rrt_proposals(
                             caps,
                             wrap_new,
                             keeps_free_part,
+                            groups,
                         ),
                         mapping,
                     )

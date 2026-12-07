@@ -494,8 +494,8 @@ ARRAY_RRT = (
 
 
 # The same RRT with its tree inside an object of the policy's own class, kept in
-# a list and grown by a method (as in Astra seed 24). The recorder does not copy
-# object attributes, so the tree is hidden, and seen only through the list.
+# a list and grown by a method (as in Astra seed 24). What such helper objects
+# hold is recorded for the RRT reader (`trees[0].nodes`).
 OBJECT_RRT = (
     ARRAY_RRT.replace(
         "class GeneratedApproach",
@@ -545,6 +545,49 @@ OBJECT_RRT = (
         "        nodes, parent, n = trees[0].nodes, trees[0].parent, trees[0].n\n"
         "        path, k = [], n - 1\n",
     )
+)
+
+
+# The same RRT with its tree kept on the policy object itself (`self.nodes`):
+# the policy's own attributes are not recorded, so the tree stays hidden.
+SELF_RRT = ARRAY_RRT.replace(
+    """        nodes = np.zeros((600, 2))
+        parent = np.full(600, -1)
+        nodes[0], n = start, 1
+        for _ in range(500):
+            if self.rng.random() < 0.2:
+                q = np.asarray(goal)
+            else:
+                q = self.rng.uniform(0.1, 2.4, size=2)
+            i = int(np.argmin(np.hypot(*(nodes[:n] - q).T)))
+            step = q - nodes[i]
+            new = nodes[i] + step * min(1.0, 0.1 / max(math.hypot(*step), 1e-9))
+            if not self._free(new, obstacles):
+                continue
+            nodes[n], parent[n] = new, i
+            n += 1
+            if math.hypot(*(new - goal)) < 0.1:
+                break
+""",
+    """        self.nodes = np.zeros((600, 2))
+        self.parent = np.full(600, -1)
+        self.nodes[0], self.n = start, 1
+        for _ in range(500):
+            if self.rng.random() < 0.2:
+                q = np.asarray(goal)
+            else:
+                q = self.rng.uniform(0.1, 2.4, size=2)
+            i = int(np.argmin(np.hypot(*(self.nodes[: self.n] - q).T)))
+            step = q - self.nodes[i]
+            new = self.nodes[i] + step * min(1.0, 0.1 / max(math.hypot(*step), 1e-9))
+            if not self._free(new, obstacles):
+                continue
+            self.nodes[self.n], self.parent[self.n] = new, i
+            self.n += 1
+            if math.hypot(*(new - goal)) < 0.1:
+                break
+        nodes, parent, n = self.nodes, self.parent, self.n
+""",
 )
 
 
@@ -1278,6 +1321,8 @@ class RandomHiddenStateTest(unittest.TestCase):
         cls.object_bank = discover_policy(
             cls.objects, DiscWorld(), ((1, 0),), ((3, 100),)
         )
+        cls.own = PolicyProgram(SELF_RRT)
+        cls.own_bank = discover_policy(cls.own, DiscWorld(), ((1, 0),), ((3, 100),))
 
     def part(self, text, program=None, bank=None):
         """The part whose first line contains `text`."""
@@ -1290,15 +1335,27 @@ class RandomHiddenStateTest(unittest.TestCase):
         status, _ = self.part("for _ in range(500)")
         self.assertEqual(status, "search")
 
-    def test_an_rrt_in_an_object_held_in_a_list_is_unknown_not_zero(self):
-        """Object attributes are not recorded; the tree's arrays change while
-        the loop draws random numbers, seen through the list holding it."""
-        status, audit = self.part("for _ in range(500)", self.objects, self.object_bank)
+    def test_an_rrt_in_an_object_held_in_a_list_is_explained(self):
+        """A helper object's tree is recorded by path (`trees[0].nodes`)."""
+        status, _ = self.part("for _ in range(500)", self.objects, self.object_bank)
+        self.assertEqual(status, "search")
+        (explanation,) = self.object_bank.parts[
+            next(
+                s
+                for s, i in self.objects.sites.items()
+                if "for _ in range(500)" in i["source"]
+            )
+        ]["explanations"]
+        self.assertEqual(explanation.mapping.nodes, ("trees[0].nodes",))
+        self.assertEqual(explanation.mapping.counts, ("trees[0].n",))
+
+    def test_an_rrt_on_the_policy_object_is_unknown_not_zero(self):
+        """The policy's own attributes are not recorded; the tree's arrays
+        change while the loop draws random numbers."""
+        status, audit = self.part("for _ in range(500)", self.own, self.own_bank)
         self.assertEqual(status, UNREADABLE)
         self.assertEqual(audit["unreadable"], "random_with_hidden_state")
-        self.assertIn(
-            audit["worklist"]["worklist"], ("trees[0].nodes", "trees[0].parent")
-        )
+        self.assertIn(audit["worklist"]["worklist"], ("self.nodes", "self.parent"))
 
     def test_the_loop_that_calls_the_planner_is_not_flagged(self):
         """The planner's draws belong to the planner's own loop."""

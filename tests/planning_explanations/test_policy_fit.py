@@ -2,6 +2,7 @@
 
 import heapq
 import json
+import math
 import unittest
 from dataclasses import asdict
 
@@ -15,8 +16,8 @@ from robocode.planning_explanations.search.policy_causality import (
     bind_plan,
 )
 from robocode.planning_explanations.search.policy_discovery import (
-    discover_policy,
     decisions,
+    discover_policy,
     validate_policy,
 )
 from robocode.planning_explanations.search.policy_domains import DiscWorld
@@ -41,6 +42,7 @@ from robocode.planning_explanations.search.policy_runner import (
 from robocode.planning_explanations.search.policy_verify import (
     GridExplanation,
     GridMapping,
+    _close,
     explanation_from_data,
     grid_predicate,
 )
@@ -109,6 +111,24 @@ class RecorderTest(unittest.TestCase):
         self.assertFalse(same_snapshot({"bad": grid}, {"bad": ~grid}))
 
 
+class ArrayDictionaryTest(unittest.TestCase):
+    """A dictionary of paths made of numpy points (`paths[i] = route(...)`)
+    cannot be encoded by its changes, since comparing two such paths compares
+    arrays element by element; it is still recorded."""
+
+    def test_a_dictionary_of_array_paths_does_not_break_recording(self):
+        """Five frames, the fourth replacing one path."""
+        capture = RunCapture()
+        paths: dict = {}
+        for i in range(3):
+            paths[i] = [np.array([0.1 * i, 0.2]), np.array([0.3, 0.4 * i])]
+            capture.record("visit", {"paths": paths})
+        paths[0] = [np.array([9.0, 9.0]), np.array([0.3, 0.0])]
+        capture.record("visit", {"paths": paths})
+        capture.record("exit", {"paths": paths})
+        self.assertEqual(len(list(capture.frames())), 5)
+
+
 class IncrementalRecorderTest(unittest.TestCase):
     """Recording only what changed decodes to exactly the full snapshots."""
 
@@ -164,6 +184,25 @@ class FitTest(unittest.TestCase):
         moves = fit_moves(steps)
         self.assertEqual(moves, EIGHT_MOVES)
         self.assertIsNone(fit_moves({(1, 0): [(0.0, 1.0), (1.0, 3.0)]}))
+
+    def test_a_diagonal_of_root_two_is_recovered_exactly(self):
+        """No decimal writes √2, and differences of float sums are off in the
+        last digit; the move's own length reproduces every observation."""
+        root2 = math.hypot(1, 1)
+        starts = (0.0, 1.0, 2.414213562373095, 7.3, 12.65685424949238)
+        steps = {(1, 1): [(a, a + root2) for a in starts], (1, 0): [(0.0, 1.0)]}
+        moves = dict(((dx, dy), c) for dx, dy, c in fit_moves(steps))
+        self.assertEqual(moves[(1, 1)], root2)
+        self.assertEqual(moves[(-1, 1)], root2)
+        self.assertEqual(moves[(1, 0)], 1.0)
+
+    def test_priorities_that_are_plain_numbers_compare_up_to_rounding(self):
+        """Frontier priorities may be numbers or tuples; rounding is not a
+        mismatch, and a number never equals a tuple."""
+        self.assertTrue(_close(48.17358552246078, 48.17358552246078 + 1e-12))
+        self.assertFalse(_close(48.17, 50.17))
+        self.assertTrue(_close((1.0, 2.0), (1.0, 2.0 + 1e-12)))
+        self.assertFalse(_close(1.0, (1.0,)))
 
     def test_weighted_octile_heuristics_are_recovered(self):
         """Priority = g + (high + 0.414 low) * 1.02 is fitted exactly."""

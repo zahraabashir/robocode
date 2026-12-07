@@ -27,7 +27,7 @@ from itertools import compress, islice
 from operator import is_not
 from typing import Any
 
-from .selectors import locate, parse
+from .selectors import locate, path_steps
 
 
 class UnsupportedProgram(ValueError):
@@ -360,6 +360,91 @@ def tree_arrays(values: dict) -> dict[str, Any]:
     return found
 
 
+def _numbers(value) -> bool:
+    return type(value) in (int, float) or _numpy_number(value)
+
+
+def _tree_part(value) -> Any:
+    """An attribute value a tree can be kept in, as the RRT reader takes it: a
+    number (a counter), a numpy array of indices or points (tree arrays, and
+    lists of indices or of points converted), else None."""
+    if type(value) is bool:
+        return None
+    if _numbers(value):
+        return plain(value)
+    if tree_array(value) or (
+        _small_array(value) and getattr(value, "ndim", 0) in (1, 2)
+    ):
+        return value
+    if type(value) not in (list, tuple) or not value:
+        return None
+    # Only reached for the policy's own objects, which numpy-using policies hold.
+    import numpy as np  # pylint: disable=import-outside-toplevel
+
+    if all(v is None or type(v) is int for v in value):
+        return np.array([-1 if v is None else v for v in value], dtype=np.int64)
+    first = value[0]
+    size = len(first) if type(first) in (tuple, list) or _small_array(first) else 0
+    if size not in TREE_COLUMNS:
+        return None
+    try:
+        table = np.array(value, dtype=float)
+    except (TypeError, ValueError):
+        return None
+    return table if table.shape == (len(value), size) else None
+
+
+def _policy_instance(value) -> bool:
+    """The policy object itself (it answers `get_action`)."""
+    return callable(getattr(type(value), "get_action", None))
+
+
+def object_attributes(values: dict) -> dict[str, Any]:
+    """What can hold a tree inside the policy's own helper objects (a `Tree`),
+    by path (`trees[0].q`, `tree.n`): the object itself held in a variable or a
+    short list, tuple or dictionary (see `tree_arrays`). The policy object is
+    left out; its attributes are watched by the random-draw sign instead."""
+    found: dict[str, Any] = {}
+    stack = [(name, value, 0) for name, value in values.items()]
+    while stack:
+        path, value, level = stack.pop()
+        if own_object(value):
+            if not _policy_instance(value):
+                for key, attribute in vars(value).items():
+                    if key.startswith("__"):
+                        continue
+                    part = _tree_part(attribute)
+                    if part is not None:
+                        found[f"{path}.{key}"] = part
+        elif (
+            level < ARRAY_NESTING
+            and type(value) in (list, tuple, dict)
+            and len(value) <= ARRAY_WIDTH
+        ):
+            items = value.items() if type(value) is dict else enumerate(value)
+            for key, item in items:
+                if type(key) in (str, int):
+                    stack.append((f"{path}[{json.dumps(key)}]", item, level + 1))
+    return found
+
+
+def point_value(value) -> tuple | None:
+    """A value as a point (2 to 16 numbers), or None."""
+    if not (
+        (type(value) in (list, tuple) and len(value) in TREE_COLUMNS)
+        or (_small_array(value) and getattr(value, "ndim", 0) == 1)
+    ):
+        return None
+    converted = plain(value)
+    if (
+        type(converted) is tuple
+        and len(converted) in TREE_COLUMNS
+        and all(type(v) in (int, float) for v in converted)
+    ):
+        return converted
+    return None
+
+
 def _array_change(value, shadow) -> tuple | None:
     """How `value` differs from the previous frame's copy `shadow`: None if
     equal, ("n", shape, flat indices, new numbers) when few entries changed or
@@ -620,8 +705,9 @@ class RunCapture:
         self.array_bytes = 0
         self.arrays_dropped = False
 
-    def record(self, kind: str, values: dict) -> None:
-        """Encode current values against the previous frame of this run."""
+    def record(self, kind: str, values: dict, side: dict | None = None) -> None:
+        """Encode current values against the previous frame of this run (and
+        `side` values for the RRT reader, see `_record_arrays`)."""
         if not self.records:
             self.callables = {
                 k: v
@@ -659,7 +745,7 @@ class RunCapture:
             unrecorded[name] = value
             if holds_mutable(value) and not self._follow(name, value, members, sizes):
                 self._compare_skeleton(name, value, sizes)
-        self._record_arrays(unrecorded, encoded)
+        self._record_arrays(unrecorded, encoded, side)
         self._settle(values, members, sizes)
         for name in list(previous):
             if name not in seen:
@@ -678,8 +764,13 @@ class RunCapture:
         )
         self._ids = ids
 
-    def _record_arrays(self, unrecorded: dict, encoded: dict) -> None:
-        """Record tree-shaped numpy arrays by their changes (tags N and n).
+    def _record_arrays(
+        self, unrecorded: dict, encoded: dict, side: dict | None = None
+    ) -> None:
+        """Record what only the RRT reader needs, by path: tree-shaped numpy
+        arrays by their changes (tags N and n), what can hold a tree inside the
+        policy's own helper objects (`trees[0].q`), and `side` values (a
+        variable's earlier values in the pass, `target@0`; tag v).
 
         They are kept out of ordinary frames, so every other reader sees the
         same frames as before; `frames(arrays=True)` adds them by path.
@@ -687,9 +778,23 @@ class RunCapture:
         if self.arrays_dropped:
             return
         found = tree_arrays(unrecorded) if unrecorded else {}
+        if unrecorded:
+            found.update(object_attributes(unrecorded))
+        found.update(side or {})
         shadows = self._arrays
         for path, value in found.items():
-            item = _array_change(value, shadows.get(path))
+            if type(value).__name__ != "ndarray":
+                old = shadows.get(path)
+                if type(old) is type(value) and old == value:
+                    continue
+                self._previous.pop(path, None)
+                encoded[path] = ("v", value)
+                shadows[path] = value
+                continue
+            old = shadows.get(path)
+            item = _array_change(
+                value, old if type(old).__name__ == "ndarray" else None
+            )
             if item is None:
                 continue
             # A variable that held a plain value before holds an array now.
@@ -929,7 +1034,16 @@ class RunCapture:
             before = old.get(key, _MISSING)
             if before is item:
                 continue
-            if before is _MISSING or type(before) is not type(item) or before != item:
+            try:
+                changed = (
+                    before is _MISSING
+                    or type(before) is not type(item)
+                    or bool(before != item)
+                )
+            except ValueError:
+                # Values such as numpy arrays compare element by element.
+                return False
+            if changed:
                 if not (immutable(key) and immutable(item)):
                     return False
                 changes[key] = item
@@ -948,14 +1062,18 @@ class RunCapture:
 
         The yielded dict is reused: copy to keep. With `arrays`, tree-shaped
         numpy arrays are included too, by path (`a`, `ts[0]`), as arrays that
-        later frames update in place.
+        later frames update in place, and so are what the policy's own helper
+        objects hold (`trees[0].q`) and a variable's earlier values in each pass
+        (`target@0`).
         """
         working: dict[str, Any] = {}
         for kind, encoded in self.records:
             for name, item in encoded.items():
                 tag = item[0]
-                if tag in ("N", "n") and not arrays:
+                if tag in ("N", "n", "v") and not arrays:
                     working.pop(name, None)
+                elif tag == "v":
+                    working[name] = item[1]
                 elif tag == "N":
                     working[name] = item[1].copy()
                 elif tag == "n":
@@ -1037,6 +1155,23 @@ class RunRecord:
     # its last checkpoint; and the hidden state at that checkpoint.
     drew: bool = False
     hidden: dict | None = None
+    # Values bound in the current pass to names the loop body sets more than
+    # once: each value as it stood when the name was set again (the last one
+    # still live), recorded at the next checkpoint as `name@0`, `name@1`, ...
+    bindings: dict = field(default_factory=dict)
+
+    def take_bindings(self) -> dict[str, tuple]:
+        """The pass's bound values that are points, by `name@k`; then forget them."""
+        found: dict[str, tuple] = {}
+        for name, bound in self.bindings.items():
+            bound[-1] = point_value(bound[-1])
+            found.update(
+                (f"{name}@{k}", value)
+                for k, value in enumerate(bound)
+                if value is not None
+            )
+        self.bindings = {}
+        return found
 
 
 class Session:
@@ -1087,8 +1222,9 @@ class Session:
     def record(self, run: RunRecord, kind: str, values: dict) -> None:
         """One frame of one run, counted for the call (and snapshotted unless the
         session keeps only another run's values)."""
+        side = run.take_bindings() if run.bindings else None
         if self.only is None or (run.site, run.ordinal) == self.only:
-            run.capture.record(kind, values)
+            run.capture.record(kind, values, side)
         self.frames += 1
 
     @property
@@ -1203,6 +1339,16 @@ class Recorder:
             run.exited = True
             run.capture.finish()
 
+    def bound(self, run: RunRecord | None, name: str, value) -> None:
+        """A name the loop body sets more than once was just set: the value it
+        held until now is kept as it stands, and the new one is followed."""
+        if run is None or not self.sessions or not self.sessions[-1].capture:
+            return
+        bound = run.bindings.setdefault(name, [])
+        if bound:
+            bound[-1] = point_value(bound[-1])
+        bound.append(value)
+
     def enter(self, site: str) -> RunRecord | None:
         """A loop statement is about to run: one new run of this part."""
         if not self.sessions:
@@ -1255,27 +1401,89 @@ class Recorder:
             run.capture.finish()
 
 
+def _move_row(table, index: int, entry) -> None:
+    """Set one node of a list of points or a numpy table, keeping its form."""
+    if type(table).__name__ == "ndarray":
+        table[index] = entry
+    else:
+        item = table[index]
+        table[index] = list(entry) if type(item) is list else entry
+
+
+def _rows(table, stop: int):
+    """The first `stop` nodes of a list of points or a numpy table, as an
+    array, or None if they are not all points of one size."""
+    import numpy as np  # pylint: disable=import-outside-toplevel
+
+    try:
+        rows = np.asarray(table[:stop], dtype=float)
+    except (TypeError, ValueError):
+        return None
+    return rows if rows.ndim == 2 and len(rows) == stop else None
+
+
+def _tree_copies(values: dict, target, index: int) -> list:
+    """Other live tables holding the same nodes as `target` up to and including
+    row `index` (a numpy mirror of a list tree, or the other way round): in a
+    variable, a short list, tuple or dict, or a helper object's attribute."""
+    import numpy as np  # pylint: disable=import-outside-toplevel
+
+    prefix = _rows(target, index + 1)
+    if prefix is None:
+        return []
+    found, seen = [], {id(target)}
+    stack = [(value, 0) for value in values.values()]
+    while stack:
+        value, level = stack.pop()
+        if id(value) in seen:
+            continue
+        seen.add(id(value))
+        if own_object(value) and not _policy_instance(value):
+            stack.extend((v, level + 1) for v in vars(value).values())
+            continue
+        if type(value).__name__ == "ndarray" or (
+            type(value) is list and len(value) > index and point_value(value[0])
+        ):
+            if len(value) > index and getattr(value, "ndim", 2) == 2:
+                rows = _rows(value, index + 1)
+                if (
+                    rows is not None
+                    and rows.shape == prefix.shape
+                    and np.allclose(rows, prefix, rtol=1e-12, atol=1e-12)
+                ):
+                    found.append(value)
+            continue
+        if level < ARRAY_NESTING and type(value) in (list, tuple, dict):
+            if len(value) <= ARRAY_WIDTH:
+                items = value.values() if type(value) is dict else value
+                stack.extend((v, level + 1) for v in items)
+    return found
+
+
 def apply_edit(values: dict, edit: SearchEdit) -> None:
     """Mutate the live container so aliases keep Python semantics."""
     if edit.operation == "move_node":
         # A sampling tree's node, in a list of points or a numpy table, which
-        # may sit inside a tuple (`trees[0][0]`); it is changed in place.
-        name, keys = parse(edit.selector)
-        target = values[edit.selector] if edit.selector in values else values[name]
-        for key in () if edit.selector in values else keys:
-            if type(target) not in (list, tuple, dict):
-                raise ValueError("Node paths enter lists, tuples and dicts only")
-            target = target[key]
+        # may sit inside a tuple (`trees[0][0]`) or one of the policy's own
+        # objects (`trees[0].q`); it is changed in place.
+        name, steps = path_steps(edit.selector)
+        target = values[name]
+        for step, key in steps:
+            if step == "attr" and own_object(target):
+                target = getattr(target, str(key))
+            elif step == "item" and type(target) in (list, tuple, dict):
+                target = target[key]
+            else:
+                raise ValueError("Node paths enter lists, tuples, dicts and objects")
         if edit.cell is None or edit.entry is None:
             raise ValueError("A node edit names a node and its new point")
         (index,) = edit.cell
-        item = target[index]
-        if type(target).__name__ == "ndarray":
-            target[index] = edit.entry
-        elif type(target) is list:
-            target[index] = list(edit.entry) if type(item) is list else edit.entry
-        else:
+        if type(target).__name__ != "ndarray" and type(target) is not list:
             raise ValueError("Node edits need a live list or array")
+        # A tree kept twice (a list and a numpy mirror the nearest-node search
+        # reads) is one tree: the node moves in every copy.
+        for copy_ in [target, *_tree_copies(values, target, index)]:
+            _move_row(copy_, index, edit.entry)
         return
     container, key = locate(values, edit.selector)
     target = container[key]
@@ -1824,6 +2032,7 @@ class _Transformer(ast.NodeTransformer):
         start = ast.parse(f"{token} = {RECORDER}.enter({site!r})").body[0]
         visit = ast.parse(f"{RECORDER}.visit({token}, locals())").body[0]
         leave = ast.parse(f"{RECORDER}.leave({token}, locals())").body[0]
+        node.body = _note_bindings(node.body, token, _set_twice(node.body))
         rewriter = _ReturnCheckpoints(token)
         body = [rewriter.visit(statement) for statement in node.body]
         body = [
@@ -1848,6 +2057,7 @@ class _Transformer(ast.NodeTransformer):
         visit = ast.parse(f"{RECORDER}.visit({token}, locals())").body[0]
         stop = ast.If(ast.UnaryOp(ast.Not(), node.test), [ast.Break()], [])
         leave = ast.parse(f"{RECORDER}.leave({token}, locals())").body[0]
+        node.body = _note_bindings(node.body, token, _set_twice(node.body))
         rewriter = _ReturnCheckpoints(token)
         body = [rewriter.visit(statement) for statement in node.body]
         body = [
@@ -1858,6 +2068,61 @@ class _Transformer(ast.NodeTransformer):
         for statement in result:
             ast.copy_location(statement, node)
         return result
+
+
+# Blocks whose statements belong to the enclosing part; a nested `while` is a
+# part of its own, and a nested definition is not run by the loop.
+_BLOCKS = (ast.If, ast.For, ast.AsyncFor, ast.With, ast.AsyncWith, ast.Try)
+
+
+def _own_statements(body: list) -> Iterator[ast.stmt]:
+    """A loop body's statements, nested blocks included (see `_BLOCKS`)."""
+    for statement in body:
+        yield statement
+        if isinstance(statement, _BLOCKS):
+            for name in ("body", "orelse", "finalbody"):
+                yield from _own_statements(getattr(statement, name, None) or [])
+            for handler in getattr(statement, "handlers", None) or []:
+                yield from _own_statements(handler.body)
+
+
+def _assigned(statement: ast.stmt) -> list[str]:
+    """Names an assignment statement sets (`a = ...`, `a, b = ...`)."""
+    if not isinstance(statement, ast.Assign):
+        return []
+    return [
+        node.id
+        for target in statement.targets
+        for node in ast.walk(target)
+        if isinstance(node, ast.Name)
+        and isinstance(node.ctx, ast.Store)
+        and not node.id.startswith("__")
+    ]
+
+
+def _set_twice(body: list) -> set[str]:
+    """Names a loop body sets in more than one statement: a pass may hold
+    several values of each (a target overwritten by the new node)."""
+    counts = Counter(n for s in _own_statements(body) for n in set(_assigned(s)))
+    return {name for name, count in counts.items() if count > 1}
+
+
+def _note_bindings(body: list, token: str, names: set[str]) -> list:
+    """After every assignment to one of `names`, tell the recorder its value."""
+    result = []
+    for statement in body:
+        if isinstance(statement, _BLOCKS):
+            for name in ("body", "orelse", "finalbody"):
+                block = getattr(statement, name, None)
+                if block:
+                    setattr(statement, name, _note_bindings(block, token, names))
+            for handler in getattr(statement, "handlers", None) or []:
+                handler.body = _note_bindings(handler.body, token, names)
+        result.append(statement)
+        for name in dict.fromkeys(n for n in _assigned(statement) if n in names):
+            note = ast.parse(f"{RECORDER}.bound({token}, {name!r}, {name})").body[0]
+            result.append(ast.copy_location(note, statement))
+    return result
 
 
 def _wrap_method(function: ast.FunctionDef) -> None:

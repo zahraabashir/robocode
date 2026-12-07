@@ -29,11 +29,16 @@ SNAP_DIGITS = range(1, 18)
 FIT_TOL = 1e-9
 
 
-def _snap(raw: float, reproduces) -> float:
-    """The shortest decimal constant reproducing every observation, else `raw`."""
+def _snap(raw: float, reproduces, natural: tuple = ()) -> float:
+    """The shortest decimal constant reproducing every observation, else the
+    first `natural` value that does (a move's own length, such as √2, which no
+    decimal writes exactly), else `raw`."""
     for digits in SNAP_DIGITS:
         value = float(f"{raw:.{digits}g}")
         if reproduces(value):
+            return value
+    for value in natural:
+        if _close(value, raw) and reproduces(value):
             return value
     return raw
 
@@ -108,7 +113,11 @@ def fit_moves(steps: dict) -> tuple | None:
         raw = raws[len(raws) // 2]
         if not raw > 0 or not all(_close(r, raw) for r in raws):
             return None
-        costs[offset] = _snap(raw, lambda c, p=pairs: all(a + c == b for a, b in p))
+        costs[offset] = _snap(
+            raw,
+            lambda c, p=pairs: all(a + c == b for a, b in p),
+            (math.hypot(*offset),),
+        )
     for kind in (AXIS, DIAGONAL):
         seen = {costs[o] for o in kind if o in costs}
         if len(seen) == 1:

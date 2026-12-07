@@ -45,7 +45,10 @@ from robocode.planning_explanations.search.policy_runner import (
     RunCapture,
     RunRecord,
     SearchEdit,
+    Session,
+    apply_edit,
 )
+from robocode.planning_explanations.search.selectors import path_steps
 
 
 def run_of(*frames, end="exit") -> RunRecord:
@@ -359,6 +362,143 @@ def supported(role: dict, run: RunRecord) -> list[RrtExplanation]:
     return fewest_read(found)
 
 
+# A tree kept inside a helper object, and a target the pass overwrites: the
+# sampled target is shifted in place, used, then replaced by the new node.
+HIDDEN = """
+import numpy as np
+
+
+class Tree:
+    def __init__(self, root):
+        self.q = np.zeros((100, 3))
+        self.q[0] = root
+        self.n = 1
+        self.parent = [-1]
+
+    def add(self, point, parent):
+        self.q[self.n] = point
+        self.parent.append(parent)
+        self.n += 1
+
+
+class GeneratedApproach:
+    def __init__(self, action_space, observation_space, primitives):
+        self.rng = np.random.default_rng(0)
+        self.plan = np.zeros((80, 3))
+
+    def reset(self, state, info):
+        trees = [Tree((0.0, 0.0, 0.0))]
+        for _ in range(3):
+            target = self.rng.uniform(0, 1, size=3)
+            target[0] += 1.0
+            trees[0].add(target * 0.5, 0)
+            target = trees[0].q[trees[0].n - 1].copy()
+
+    def get_action(self, state):
+        return (0.0, 0.0)
+"""
+
+
+def hidden_run() -> RunRecord:
+    """The one run of HIDDEN's loop."""
+    program = PolicyProgram(HIDDEN)
+    session = Session()
+    program.recorder.sessions.append(session)
+    program.policy_class(True)(None, None, None).reset(None, None)
+    program.recorder.sessions.pop()
+    assert len(session.runs) == 1
+    return session.runs[0]
+
+
+class HiddenTreesTest(unittest.TestCase):
+    """What snapshots miss, recorded for the RRT reader only."""
+
+    def test_a_helper_objects_tree_is_recorded_by_path(self):
+        """`trees[0].q` (a table), `.n` (a counter) and `.parent` (a list of
+        indices, as an array); the policy's own attributes stay unrecorded."""
+        frames = [dict(v) for _, v in hidden_run().capture.frames(arrays=True)]
+        last = frames[-1]
+        self.assertEqual(last["trees[0].n"], 4)
+        self.assertEqual(last["trees[0].parent"].tolist(), [-1, 0, 0, 0])
+        self.assertEqual(last["trees[0].q"].shape, (100, 3))
+        self.assertTrue(all("self.plan" not in f for f in frames))
+
+    def test_a_target_overwritten_in_the_pass_is_kept(self):
+        """`target` is set twice per pass: `target@0` is the sampled target as it
+        stood when replaced (shifted in place), `target@1` the new node."""
+        frames = [dict(v) for _, v in hidden_run().capture.frames(arrays=True)]
+        second = frames[1]
+        sampled, node = np.array(second["target@0"]), np.array(second["target@1"])
+        self.assertGreater(sampled[0], 1.0)  # the in-place shift is included
+        self.assertTrue(np.allclose(node, sampled * 0.5))
+        self.assertTrue(np.allclose(second["trees[0].q"][1], node))
+
+    def test_ordinary_frames_are_unchanged(self):
+        """Every other reader sees no object paths and no pass values."""
+        for _, values in hidden_run().capture.frames():
+            self.assertFalse([k for k in values if "." in k or "@" in k])
+
+    def test_a_moved_node_moves_in_every_copy_of_the_tree(self):
+        """A tree kept as a list and mirrored in a numpy table (the one the
+        nearest-node search reads) is one tree: both copies move; the other
+        tree, which shares no rows with it, does not."""
+        trees = [
+            [np.array([0.0, 0.0, 0.0]), np.array([1.0, 0.0, 0.0])],
+            [np.array([5.0, 5.0, 0.0])],
+        ]
+        mirror = [np.zeros((10, 3)), np.zeros((10, 3))]
+        mirror[0][:2] = trees[0]
+        mirror[1][:1] = trees[1]
+        values = {"trees": trees, "arrays": mirror}
+        edit = SearchEdit(
+            "site", 0, 1, "move_node", "trees[0]", entry=(1.0, 0.5, 0.0), cell=(1,)
+        )
+        apply_edit(values, edit)
+        self.assertEqual(tuple(trees[0][1]), (1.0, 0.5, 0.0))
+        self.assertEqual(tuple(mirror[0][1]), (1.0, 0.5, 0.0))
+        self.assertEqual(tuple(mirror[1][1]), (0.0, 0.0, 0.0))
+
+    def test_paths_enter_attributes(self):
+        """Node paths may step through attributes, never private ones."""
+        self.assertEqual(
+            path_steps("trees[0].q"), ("trees", (("item", 0), ("attr", "q")))
+        )
+        for bad in ("trees[i].q", "x.__dict__", "f(x)"):
+            with self.assertRaises(ValueError):
+                path_steps(bad)
+
+    def test_a_grouped_step_limit_is_a_different_explanation(self):
+        """Aiming at (3, 4, 0.1) from the origin: x and y share one length of 1,
+        the angle has its own limit of 1. The grouped limit lands on (0.6, 0.8,
+        0.02); a box limit of 1 lands on (0.75, 1, 0.025), and a plain length
+        of 1 just short of the grouped point."""
+        grouped = RrtExplanation(
+            RrtSpec(
+                1,
+                "first",
+                (1.0, 1.0, 1.0),
+                (),
+                "groups",
+                (1.0, 1.0, 1.0),
+                groups=((0, 1), (2,)),
+            ),
+            ONE_TREE.mapping,
+        )
+        start = {"nodes": [(0.0, 0.0, 0.0)], "parent": [-1]}
+        step = {
+            "nodes": [(0.0, 0.0, 0.0), (0.6, 0.8, 0.02)],
+            "parent": [-1, 0],
+            "q": (3.0, 4.0, 0.1),
+        }
+        run = run_of(start, step, step)
+        self.assertEqual(compare_rrt(grouped, run)[0]["status"], "supported")
+        for norm in ("max", "round"):
+            other = RrtExplanation(
+                replace(grouped.spec, norm=norm, groups=()), ONE_TREE.mapping
+            )
+            self.assertEqual(compare_rrt(other, run)[0]["reason"], "node_mismatch")
+
+
 class TreePlansTest(unittest.TestCase):
     """Reading a stored plan out of the trees, and moving a node."""
 
@@ -480,6 +620,38 @@ class FittingTest(unittest.TestCase):
         self.assertTrue(
             any(e.spec == spec for e in supported(role, run)), supported(role, run)
         )
+
+    def test_a_grouped_step_limit_is_recovered(self):
+        """Astra seed 24's limit, `max(hypot(dx, dy) / 0.2, |dθ| / 0.6)`, and its
+        nearest weights (1, 1, 0.04), grown by the engine: the grouping, the
+        limits and the angle come back from the run."""
+        spec = RrtSpec(
+            1,
+            "first",
+            (1.0, 1.0, 0.04),
+            (2,),
+            "groups",
+            (0.2, 0.2, 0.6),
+            True,
+            groups=((0, 1), (2,)),
+        )
+
+        def draw(rng):
+            return (
+                rng.uniform(0, 2.5),
+                rng.uniform(0, 2.5),
+                rng.uniform(-math.pi, math.pi),
+            )
+
+        run = grown_run(spec, (1.0, 1.0, 0.0), draw, 300)
+        (role,) = [r for r in rrt_bindings([run]) if r["target"] == "q"]
+        limits = {
+            (norm, groups, caps)
+            for fit in fit_rrt(role, [run])
+            for norm, groups, caps, _ in fit["limits"]
+        }
+        self.assertIn(("groups", ((0, 1), (2,)), (0.2, 0.2, 0.6)), limits)
+        self.assertTrue(any(e.spec == spec for e in supported(role, run)))
 
     def test_an_angle_weight_written_as_a_factor_is_found(self):
         """Seed 42 scales the angle difference by 0.25 before squaring. Its
@@ -683,6 +855,94 @@ PREGROWN_RRT = RRT_ONCE.replace(
 """,
 )
 
+# Astra seed 24's way of planning, in the disc world: RRT-Connect over (x, y,
+# angle) poses, trees inside `_Tree` objects held in a list, a grouped step limit
+# (0.1 m of travel or 0.5 rad of turn, whichever binds), and a sampled target
+# overwritten by the new node before the next checkpoint.
+OBJECT_CONNECT = (
+    _TOP.replace(
+        "class GeneratedApproach:",
+        """import numpy as np
+
+
+class _Tree:
+    def __init__(self, roots):
+        self.n = len(roots)
+        self.q = np.zeros((4000, 3))
+        self.q[: self.n] = roots
+        self.parent = [-1] * self.n
+
+    def nearest(self, target):
+        d = self.q[: self.n] - target
+        d[:, 2] = (d[:, 2] + math.pi) % (2 * math.pi) - math.pi
+        return int(np.argmin(d[:, 0] ** 2 + d[:, 1] ** 2 + 0.04 * d[:, 2] ** 2))
+
+    def add(self, point, parent):
+        self.q[self.n] = point
+        self.parent.append(parent)
+        self.n += 1
+        return self.n - 1
+
+
+class GeneratedApproach:""",
+    )
+    + """
+    def _extend(self, tree, target, obstacles, index=None):
+        if index is None:
+            index = tree.nearest(target)
+        source = tree.q[index]
+        d = target - source
+        d[2] = (d[2] + math.pi) % (2 * math.pi) - math.pi
+        scale = max(math.hypot(d[0], d[1]) / 0.1, abs(d[2]) / 0.5)
+        new = source + d / max(1.0, scale)
+        new[2] = (new[2] + math.pi) % (2 * math.pi) - math.pi
+        if not self._edge(tuple(source[:2]), tuple(new[:2]), obstacles):
+            return None, False
+        return tree.add(new, index), scale <= 1.0
+
+    def _plan(self, start, goal, obstacles):
+        trees = [_Tree([start]), _Tree([goal])]
+        side = 0
+        for _ in range(3000):
+            active, other = trees[side], trees[1 - side]
+            target = np.array([
+                self.rng.uniform(0, 2.5),
+                self.rng.uniform(0, 2.5),
+                self.rng.uniform(-math.pi, math.pi),
+            ])
+            index, _ = self._extend(active, target, obstacles)
+            if index is not None:
+                target = active.q[index].copy()
+                other_index = other.nearest(target)
+                for _ in range(100):
+                    step, reached = self._extend(other, target, obstacles, other_index)
+                    if step is None:
+                        break
+                    other_index = step
+                    if reached:
+                        return self._join(trees, side, index, other_index)
+            side = 1 - side
+        return []
+
+    def _join(self, trees, side, index, other_index):
+        halves = []
+        for tree, k in ((trees[side], index), (trees[1 - side], other_index)):
+            half = []
+            while k >= 0:
+                half.append((float(tree.q[k][0]), float(tree.q[k][1])))
+                k = tree.parent[k]
+            halves.append(half)
+        path = halves[0][::-1] + halves[1][1:]
+        return path if side == 0 else path[::-1]
+
+    def reset(self, state, info):
+        self.goal = tuple(state["goal"])
+        start = np.array([*state["robot"], 0.0])
+        goal = np.array([*state["goal"], 0.0])
+        self.path = self._plan(start, goal, state["obstacles"])
+"""
+)
+
 # Grows from a random node, not the nearest one: a sampling planner the
 # family does not describe.
 RANDOM_TREE = RRT_ONCE.replace(
@@ -722,6 +982,7 @@ class DiscWorldPoliciesTest(unittest.TestCase):
         cls.random_tree = analyze(RANDOM_TREE)
         cls.partial = analyze(PARTIAL_RRT)
         cls.pregrown = analyze(PREGROWN_RRT)
+        cls.objects = analyze(OBJECT_CONNECT)
 
     def test_rrt_planned_once_is_explained(self):
         """One explanation: the target is `q`, steps are at most 0.1 long."""
@@ -837,6 +1098,29 @@ class DiscWorldPoliciesTest(unittest.TestCase):
         _, seeding, audit = tree_part(program, bank, "for dx, dy in")
         self.assertNotEqual(seeding["status"], "search")
         self.assertEqual(audit["random_passes"], 0)
+        runs = [
+            r for e in validation["episodes"] for r in e["runs"] if r["site"] == site
+        ]
+        self.assertTrue(runs)
+        self.assertTrue(all(r["status"] == "supported" for r in runs))
+        self.assertTrue(validation["summary"]["complete"])
+
+    def test_a_tree_in_objects_with_an_overwritten_target_is_explained(self):
+        """Astra seed 24's style: the trees are read inside the helper objects,
+        the target is its first value in each pass, the step limit groups x
+        and y apart from the angle; every held-out run is supported."""
+        program, bank, validation = self.objects
+        site, part, _ = tree_part(program, bank, "for _ in range(3000)")
+        self.assertEqual(part["status"], "search")
+        specs = {e.spec for e in part["explanations"]}
+        self.assertTrue(specs)
+        for explanation in part["explanations"]:
+            self.assertEqual(explanation.mapping.target, "target@0")
+            self.assertEqual(
+                set(explanation.mapping.nodes), {"trees[0].q", "trees[1].q"}
+            )
+            self.assertEqual(explanation.spec.groups, ((0, 1), (2,)))
+            self.assertEqual(explanation.spec.caps, (0.1, 0.1, 0.5))
         runs = [
             r for e in validation["episodes"] for r in e["runs"] if r["site"] == site
         ]

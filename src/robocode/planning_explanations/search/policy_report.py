@@ -334,7 +334,15 @@ def _rrt_row(site: str, part: dict, identifier: str | None) -> list:
         spec.turns,
         list(spec.weights),
         list(spec.wrap) or None,
-        "box" if spec.norm == "max" else "length",
+        (
+            "box"
+            if spec.norm == "max"
+            else (
+                "length"
+                if spec.norm == "round"
+                else "groups " + " ".join(str(list(g)) for g in spec.groups)
+            )
+        ),
         list(spec.caps),
         spec.wrap_new,
         f"{trees}; target={mapping.target}",

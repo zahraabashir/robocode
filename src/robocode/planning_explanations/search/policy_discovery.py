@@ -121,7 +121,8 @@ def mapping_paths(explanation) -> tuple[str, ...]:
 
 
 def sampling(part: dict) -> bool:
-    """A part explained as a sampling tree (RRT): no paired edits or plan links yet."""
+    """A part explained as a sampling tree (RRT): its probes move tree nodes and
+    its plans are read out of the tree path (policy_rrt_plans)."""
     return any(isinstance(e, RrtExplanation) for e in part.get("explanations", ()))
 
 
@@ -1369,6 +1370,11 @@ def _best(scores: dict) -> str:
     return min(scores, key=lambda key: (-scores[key], key))
 
 
+def _first_best(scores: dict) -> str:
+    """The highest score; the earliest entry breaks ties."""
+    return max(scores, key=lambda key: scores[key])
+
+
 def _bank_parts(bank_parts: dict) -> dict:
     """Validation view: frozen explanations, preselection and one read-out."""
     return {
@@ -1558,7 +1564,11 @@ def discover_policy(
         audit["parts"][site]["bank"] = len(bank)
         part["explanations"] = bank
         part["status"] = "search" if bank else "no_explanation"
-        part["selected"] = _best(means) if means else None
+        # Sampling trees' banked explanations differ only in how a weight is
+        # written; ties go to the earlier proposal (the code's usual form),
+        # not to an identifier that changes with the spec's fields.
+        pick = _first_best if sampling(part) else _best
+        part["selected"] = pick(means) if means else None
         counts = {
             name: sum(
                 name in v["links"]

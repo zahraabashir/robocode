@@ -32,6 +32,37 @@ def parse(selector: str) -> tuple[str, tuple[str | int, ...]]:
         raise ValueError("Invalid selection-only mapping") from exc
 
 
+@lru_cache(maxsize=4096)
+def path_steps(path: str) -> tuple[str, tuple[tuple[str, str | int], ...]]:
+    """A local followed by literal subscripts and attribute names (`trees[0].q`):
+    the local and each step, ("item", key) or ("attr", name).
+
+    Only a sampling tree's paths use attributes (its trees may live in the
+    policy's own objects); every other selector stays subscript-only (`parse`).
+    """
+    try:
+        node = ast.parse(path, mode="eval").body
+        steps: list[tuple[str, str | int]] = []
+        while isinstance(node, (ast.Subscript, ast.Attribute)):
+            if isinstance(node, ast.Attribute):
+                if node.attr.startswith("__"):
+                    raise ValueError("Paths do not enter private attributes")
+                steps.append(("attr", node.attr))
+            else:
+                key = ast.literal_eval(node.slice)
+                if type(key) not in (str, int):
+                    raise ValueError("Path keys must be literal strings or integers")
+                steps.append(("item", key))
+            node = node.value
+    except (SyntaxError, TypeError) as exc:
+        raise ValueError("Invalid path") from exc
+    if not isinstance(node, ast.Name) or node.id.startswith("__"):
+        raise ValueError("A path starts with an ordinary local")
+    if len(steps) > 6:
+        raise ValueError("Path depth exceeds the bound of six")
+    return node.id, tuple(reversed(steps))
+
+
 def locate(values: dict, selector: str):
     """Return the live parent container and final key, without copying values."""
     name, keys = parse(selector)
