@@ -22,7 +22,15 @@ episodes of (its simulator time per step / the median simulator time per step of
 all runs on that episode). Policy times are divided by that factor: they read as
 seconds on a typical scoring machine. Raw times are kept in ``t_step_raw``.
 
-Usage: python experiments/reward_vs_runtime.py [--out DIR] [--include-local]
+For arbitrary run/campaign folders, use the general Pareto report instead::
+
+    python experiments/reward_vs_runtime.py DIR [DIR ...] --group-by prompt --out DIR
+    python experiments/reward_vs_runtime.py --group NAME DIR [DIR ...] --out DIR
+
+Folder mode uses raw recorded times, supports any environment and named groups,
+and selects held-out counts when recorded (otherwise all evaluation episodes).
+Use --subset all to compare all episodes. No environments or policies are loaded.
+Without folder arguments, the original Phase 0 cache analysis is unchanged.
 """
 
 from __future__ import annotations
@@ -32,10 +40,11 @@ import csv
 import json
 import math
 import re
+import sys
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import matplotlib
 
@@ -94,6 +103,7 @@ class Run:
 
     @property
     def timed(self) -> bool:
+        """Whether the run includes per-episode policy timing."""
         return bool(self.episodes) and "policy_time_s" in self.episodes[0]
 
 
@@ -330,7 +340,10 @@ def tradeoff_by_env(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         for key in ("t_step", "t_ep_median", "t_ep_p95"):
             x = np.log10([max(r[key], 1e-6) for r in rs])
             rho, p = stats.spearmanr(x, reward)
-            entry[f"rho_{key}"], entry[f"p_{key}"] = float(rho), float(p)
+            entry[f"rho_{key}"], entry[f"p_{key}"] = (
+                float(cast(Any, rho)),
+                float(cast(Any, p)),
+            )
         rho_w = _within_model_rho(rs)
         entry["rho_t_step_within_model"] = rho_w
         rho, p = entry["rho_t_step"], entry["p_t_step"]
@@ -357,7 +370,7 @@ def _within_model_rho(rs: list[dict[str, Any]]) -> float | None:
         ys += list(reward_rank[idx] - reward_rank[idx].mean())
     if len(xs) < 6 or np.std(xs) == 0 or np.std(ys) == 0:
         return None
-    return float(stats.pearsonr(xs, ys)[0])
+    return float(cast(Any, stats.pearsonr(xs, ys)[0]))
 
 
 def model_positions(rows: list[dict[str, Any]], seed: int = 0) -> list[dict[str, Any]]:
@@ -413,7 +426,7 @@ def curve_winners(
 ) -> list[dict[str, Any]]:
     """Per env (old prompt): which model's mean cap curve is highest under a tight
     and a loose limit. Models within ``tol`` of the best share the win."""
-    by_env = defaultdict(lambda: defaultdict(list))
+    by_env: dict[str, dict[str, list[dict]]] = defaultdict(lambda: defaultdict(list))
     for r in rows:
         if r["prompt"] == "old" and r["timed"] and r.get("cap_60") is not None:
             by_env[r["env"]][r["model"]].append(r)
@@ -478,14 +491,14 @@ def within_model_pooled(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def _slowest_share(per_env: dict, model: str, envs: list[str]) -> float:
     """Fraction of envs where this model has the highest mean time z."""
     wins = sum(
-        1 for e in envs if max(per_env[e], key=lambda m: per_env[e][m][0]) == model
+        max(per_env[e].items(), key=lambda item: item[1][0])[0] == model for e in envs
     )
     return wins / len(envs)
 
 
 def kendall_w(rows: list[dict[str, Any]], models: tuple[str, ...]) -> dict[str, Any]:
     """Agreement of envs on the models' time ordering (median log t_step per model)."""
-    by_env = defaultdict(lambda: defaultdict(list))
+    by_env: dict[str, dict[str, list[float]]] = defaultdict(lambda: defaultdict(list))
     for r in rows:
         if r["prompt"] == "old" and r["timed"]:
             by_env[r["env"]][r["model"]].append(math.log10(max(r["t_step"], 1e-6)))
@@ -667,7 +680,8 @@ def fig_cap_curves(rows: list[dict[str, Any]], out: Path) -> None:
     handles, labels = axes.flat[0].get_legend_handles_labels()
     fig.legend(handles, labels, loc="upper center", ncol=4, frameon=False, fontsize=9)
     fig.supxlabel(
-        "Per-episode time limit applied after the fact (s, machine-corrected, log scale)",
+        "Per-episode time limit applied after the fact "
+        "(s, machine-corrected, log scale)",
         color=INK_2,
     )
     fig.supylabel("Test solve rate (mean over seeds)", color=INK_2)
@@ -758,14 +772,39 @@ def _write_csv(path: Path, rows: list[dict[str, Any]]) -> None:
 
 
 def main() -> None:
+    """Dispatch explicit folders to Pareto reports or run the legacy cache study."""
+    # Also support direct execution as ``python experiments/reward_vs_runtime.py``.
+    if str(REPO) not in sys.path:
+        sys.path.insert(0, str(REPO))
+    from experiments import pareto_analysis  # pylint: disable=import-outside-toplevel
+
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--out", type=Path, default=REPO / "outputs/reward-vs-runtime")
+    pareto_analysis.add_arguments(parser)
+    parser.add_argument(
+        "--out",
+        type=Path,
+        help="report folder (folder mode: outputs/pareto-analysis; "
+        "legacy mode: outputs/reward-vs-runtime)",
+    )
     parser.add_argument(
         "--include-local",
         action="store_true",
         help="also load the local Astra runs with other prompts (VTG, neutral)",
     )
     args = parser.parse_args()
+    if args.dirs or args.group:
+        args.out = args.out or REPO / "outputs/pareto-analysis"
+        if args.include_local:
+            parser.error("folder mode cannot be combined with --include-local")
+        try:
+            pareto_analysis.analyze(args)
+        except ValueError as error:
+            parser.error(str(error))
+        return
+    folder_options = ("--group-by", "--subset", "--caps", "--include-incomplete")
+    if any(arg.split("=", 1)[0] in folder_options for arg in sys.argv[1:]):
+        parser.error("folder analysis options require input directories or --group")
+    args.out = args.out or REPO / "outputs/reward-vs-runtime"
     args.out.mkdir(parents=True, exist_ok=True)
 
     runs = load_cache() + (load_local() if args.include_local else [])
@@ -794,7 +833,8 @@ def main() -> None:
 
     cache_rows = [r for r in rows if r["prompt"] == "old"]
     print(
-        f"runs: {len(rows)} ({len(cache_rows)} cache, {len(rows) - len(cache_rows)} local); "
+        f"runs: {len(rows)} ({len(cache_rows)} cache, "
+        f"{len(rows) - len(cache_rows)} local); "
         f"timed: {sum(r['timed'] for r in rows)}"
     )
     print("machine speed factor (simulator time vs typical; <1 = faster machine):")
@@ -813,15 +853,17 @@ def main() -> None:
             f"  {w['model']:9s} envs={w['envs']:2d} runs={w['runs']:3d} "
             f"rho={w['rho']:+.2f} p={w['p']:.3f}"
         )
-    counts = defaultdict(int)
+    counts: dict[str, int] = defaultdict(int)
     for t in trade:
         counts[t["verdict"]] += 1
     print("trade-off verdicts:", dict(counts))
     for p in pos:
         print(
             f"  {p['model']:9s} envs={p['n_envs']:2d} time_z={p['time_z']:+.2f} "
-            f"[{p['time_z_lo']:+.2f},{p['time_z_hi']:+.2f}] reward_z={p['reward_z']:+.2f} "
-            f"[{p['reward_z_lo']:+.2f},{p['reward_z_hi']:+.2f}] slowest in {p['slowest_share']:.0%}"
+            f"[{p['time_z_lo']:+.2f},{p['time_z_hi']:+.2f}] "
+            f"reward_z={p['reward_z']:+.2f} "
+            f"[{p['reward_z_lo']:+.2f},{p['reward_z_hi']:+.2f}] "
+            f"slowest in {p['slowest_share']:.0%}"
         )
     changed = [w for w in winners if w["best_model_changes"]]
     print(

@@ -263,6 +263,61 @@ python -m experiments.results_viewer --root outputs/ --port 8000
 
 Open `http://localhost:8000` for the viewer. `render_videos=true` saves rollout videos. `approach.telemetry=true` records synthesis environment interactions (source-access telemetry requires a registered environment class). `record_approach_history=true` replays sandbox Git snapshots for inspection; it is not the 100-instance paper evaluation of each historical program. `determinism_check_num_episodes` (default 10, 0 to disable) replays that many eval episodes twice and records the agreement rate, so a generated policy that budgets its search on wall clock is visible in the run rather than during analysis. See [advanced operations](docs/advanced-operations.md).
 
+### Performance–runtime and Pareto analysis
+
+Pass any completed run folders or campaign folders to the analysis command. It
+recursively reads saved `results.json` and Hydra metadata, without loading policies,
+starting Docker, or reevaluating episodes. For the four prompt campaigns:
+
+```bash
+.venv/bin/python experiments/reward_vs_runtime.py \
+  multirun/pareto-r1-packing3d_generalized \
+  multirun/pareto-r1-shelf3d_generalized \
+  multirun/pareto-r1-pushpullhook2d \
+  multirun/pareto-r1-rovers_generalized \
+  --group-by prompt --out outputs/pareto-r1-tradeoff
+```
+
+Grouping comes from saved configuration, not campaign names. `--group-by prompt`
+recognizes `N`, `N_L`, `N_S`, `N_LS`, and legacy prompts. The default
+`--group-by model-prompt` keeps models/efforts and prompt variants separate;
+`model` and `folder` are also available. For arbitrary conditions, assign names
+explicitly, with one or more input folders per group:
+
+```bash
+.venv/bin/python experiments/reward_vs_runtime.py \
+  --group baseline /path/to/baseline-runs \
+  --group intervention /path/to/intervention-runs \
+  --subset all --out outputs/custom-tradeoff
+```
+
+The default `--subset auto` uses **held-out object counts/levels** when recorded,
+and all evaluation episodes for fixed-count tasks such as PushPullHook2D.
+`--subset all` reproduces the overall evaluation means; `--subset held-out`
+restricts the report to runs with an identifiable held-out split. Both axes use
+the same selected episodes. Retain `.hydra/` and, when present, `development.json`
+with the results. Files without per-episode outcomes cannot supply Pareto data.
+
+The report contains `pareto_episode.png`, `pareto_decision.png`, `cap_curves.png`,
+`summary.md`, and CSVs for individual runs, group statistics, time-budget curves,
+and exploratory correlations. Dots represent policies, diamonds represent group
+means, and dashed lines join nondominated group means. CSVs also flag individual
+policy frontiers and include development costs, times, and input paths. Means give
+each generated policy equal weight; standard deviations describe seed variation.
+These empirical frontiers do not establish statistically significant differences.
+
+Folder mode uses **raw policy times**: compare runs evaluated on equivalent
+hardware/load. Cap curves apply stricter budgets to saved episode times; they do
+not predict results beyond the original evaluation cutoff. Override budgets with
+`--caps 0.01 0.1 1 10 60`. Overlapping input paths are deduplicated; sandbox copies,
+evaluation attempts, and `_failed` folders are excluded. Incomplete runs are
+reported and skipped unless `--include-incomplete` is supplied. Missing timings
+remain unavailable rather than being interpreted as fast policies.
+
+Without input folders, `reward_vs_runtime.py` retains the older cache-based study
+and its machine-speed correction. Folder mode defaults to `outputs/pareto-analysis`
+and never adds cache runs automatically.
+
 ### Reevaluating a frozen program
 
 `approach.load_dir` expects a **run directory containing `sandbox/approach.py`** and skips synthesis. Preserve sibling modules and match the original environment, primitives, access restrictions, and evaluation protocol. Write reevaluation to a new directory:
