@@ -43,6 +43,7 @@ from robocode.utils.bilevel import (
     build_sesame_models,
     infer_bilevel_env_name_from_path,
 )
+from robocode.utils.scene_fingerprint import scene_fingerprint
 
 
 def _load_constant_object_env_class(path: str) -> type[ConstantObjectKinDEREnv]:
@@ -79,11 +80,22 @@ class VariableObjectCountEnv(VariableCountEnv[ObjectCentricState, NDArray[Any]])
         base_steps: int = 300,
         steps_per_object: int = 150,
         hold_out_from_synthesis: bool = False,
+        development_scene_seed: int | None = None,
+        development_scene_count: int | None = None,
     ) -> None:
         """``hold_out_from_synthesis`` (default off) keeps the agent to
         ``design_counts`` while it develops: once the env server calls
         :meth:`restrict_to_synthesis`, every other count is refused, whether asked for
         by count, by an initial state or through rendering.
+
+        ``development_scene_seed`` (default off) keeps the agent to one scene while it
+        develops: once restricted, every reset builds the scene of that seed, and any
+        other seed or count is refused with one fixed message. The scene's object
+        count is ``development_scene_count`` when given (a design count), otherwise
+        the count an unpinned reset with that seed would pick. Initial states and
+        ``set_state`` are accepted only for states the environment produced from that
+        scene (see :meth:`share_visited_states`), so an edited state cannot become a
+        second scene. The evaluation env is never restricted.
         """
         # Lock the GL backend before building any backend env so rendering works;
         # driving the kinder classes directly needs no gym registry.
@@ -109,6 +121,16 @@ class VariableObjectCountEnv(VariableCountEnv[ObjectCentricState, NDArray[Any]])
             raise ValueError("design_counts must be non-empty")
         if not self._eval_counts:
             raise ValueError("eval_counts must be non-empty")
+        self._development_scene = self._resolve_development_scene(
+            development_scene_seed, development_scene_count
+        )
+        # Off until the env server restricts this env (see restrict_to_synthesis).
+        self._scene_pinned = False
+        # Fingerprints of the states this env produced while pinned; the env server
+        # swaps in one set shared by all its connections.
+        self._visited: set[str] = set()
+        # Fingerprints of scenes built by seed since the last take_scene_fingerprints.
+        self._new_scenes: list[str] = []
         # Family name for the bilevel planning models (e.g. "obstruction2d"), consumed
         # by BilevelPlanningApproach and the bilevel_models primitive. The 2D env
         # configs set it explicitly; otherwise it is inferred from the env class path,
@@ -276,6 +298,90 @@ class VariableObjectCountEnv(VariableCountEnv[ObjectCentricState, NDArray[Any]])
         """
         return int(np.random.default_rng(seed).choice(self._design_counts))
 
+    # -- one development scene ---------------------------------------------
+
+    def _resolve_development_scene(
+        self, seed: int | None, count: int | None
+    ) -> tuple[int, int] | None:
+        """The (seed, object count) of the one development scene, or None."""
+        if seed is None:
+            if count is not None:
+                raise ValueError("development_scene_count needs development_scene_seed")
+            return None
+        if int(seed) < 0:
+            raise ValueError(f"development_scene_seed must be >= 0, got {seed}")
+        if count is None:
+            count = self._count_for_seed(int(seed))
+        elif int(count) not in self._design_counts:
+            raise ValueError(
+                f"development_scene_count {count} must be one of the design counts "
+                f"{sorted(self._design_counts)}"
+            )
+        return int(seed), int(count)
+
+    @property
+    def development_scene(self) -> tuple[int, int] | None:
+        """(seed, object count) of the one development scene; None when off.
+
+        Configured whether or not this env is restricted, so the evaluation env can
+        replay the development scene for the development-scene score.
+        """
+        return self._development_scene
+
+    def restrict_to_synthesis(self) -> None:
+        """Also pin the one development scene, if configured."""
+        super().restrict_to_synthesis()
+        if self._development_scene is not None:
+            self._scene_pinned = True
+
+    def share_visited_states(self, store: set[str]) -> None:
+        """Use *store* for visited-state fingerprints (one set per env server).
+
+        Each agent connection gets its own env, so a state reached in one test
+        script and loaded in another is still recognized.
+        """
+        store.update(self._visited)
+        self._visited = store
+
+    def take_scene_fingerprints(self) -> list[str]:
+        """Fingerprints of scenes built by seed since the last call (then forget)."""
+        taken, self._new_scenes = self._new_scenes, []
+        return taken
+
+    def _one_scene_message(self) -> str:
+        assert self._development_scene is not None
+        seed, count = self._development_scene
+        return (
+            f"only one development instance is available (seed {seed}, object count "
+            f"{count}); other seeds and object counts cannot be loaded during "
+            "development"
+        )
+
+    def _pinned_reset(
+        self, seed: int | None, options: dict[str, Any] | None
+    ) -> tuple[int | None, dict[str, Any] | None]:
+        """The reset arguments that rebuild the one scene, or raise."""
+        assert self._development_scene is not None
+        scene_seed, scene_count = self._development_scene
+        options = dict(options or {})
+        if "init_state" in options:
+            self._check_visited(options["init_state"])
+            return seed, options
+        count = options.get("object_count")
+        if (seed is not None and int(seed) != scene_seed) or (
+            count is not None and int(count) != scene_count
+        ):
+            raise ValueError(self._one_scene_message())
+        options["object_count"] = scene_count
+        return scene_seed, options
+
+    def _check_visited(self, state: ObjectCentricState) -> None:
+        if scene_fingerprint(state) not in self._visited:
+            raise ValueError(
+                "only states reached from the development instance can be loaded "
+                "during development"
+            )
+
     @staticmethod
     def _coerce_state_for_backend(
         state: ObjectCentricState, backend: ConstantObjectKinDEREnv
@@ -356,6 +462,8 @@ class VariableObjectCountEnv(VariableCountEnv[ObjectCentricState, NDArray[Any]])
     def reset(
         self, *, seed: int | None = None, options: dict[str, Any] | None = None
     ) -> tuple[ObjectCentricState, dict[str, Any]]:
+        if self._scene_pinned:
+            seed, options = self._pinned_reset(seed, options)
         if options is not None and "object_count" in options:
             count = int(options["object_count"])
             backend = self._backend_for(count)
@@ -372,6 +480,10 @@ class VariableObjectCountEnv(VariableCountEnv[ObjectCentricState, NDArray[Any]])
             count = self._count_for_seed(seed)
             backend = self._backend_for(count)
             ocs, info = backend._object_centric_env.reset(seed=seed)
+        if options is None or "init_state" not in options:
+            self._new_scenes.append(scene_fingerprint(ocs))
+        if self._scene_pinned:
+            self._visited.add(scene_fingerprint(ocs))
         self._current_backend = backend
         self._current_count = count
         self._current_ocs = ocs
@@ -389,6 +501,8 @@ class VariableObjectCountEnv(VariableCountEnv[ObjectCentricState, NDArray[Any]])
             truncated,
             info,
         ) = self._current_backend._object_centric_env.step(action)
+        if self._scene_pinned:
+            self._visited.add(scene_fingerprint(obs))
         self._current_ocs = obs
         return (
             obs,
@@ -403,6 +517,8 @@ class VariableObjectCountEnv(VariableCountEnv[ObjectCentricState, NDArray[Any]])
         return self._current_ocs.copy()
 
     def set_state(self, state: ObjectCentricState) -> None:
+        if self._scene_pinned:
+            self._check_visited(state)
         count = self._infer_count(state)
         backend = self._backend_for(count)
         state = self._coerce_state_for_backend(state, backend)

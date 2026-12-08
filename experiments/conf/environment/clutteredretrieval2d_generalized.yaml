@@ -13,3 +13,10 @@ bilevel_env_name: clutteredretrieval2d
 # true: while the agent develops, refuse every object count outside design_counts
 # (strict black box only; see VariableCountEnv.restrict_to_synthesis)
 hold_out_from_synthesis: false
+# One development scene (strict black box only; null = off, the usual setup). With a
+# seed, every development reset builds that one scene and any other seed or count is
+# refused; evaluation is unchanged. The scene's object count is
+# development_scene_count when set (a design count), else the seed's own unpinned
+# count. See VariableObjectCountEnv and docs/blackbox.md.
+development_scene_seed: null
+development_scene_count: null

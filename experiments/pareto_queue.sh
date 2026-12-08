@@ -15,6 +15,9 @@
 #   NUM_EVAL_TASKS  evaluation episodes saved in the checkpoint (default 100)
 #   EXTRA     more Hydra overrides for every run (default none), e.g.
 #             EXTRA=environment.hold_out_from_synthesis=true
+#   SCENE_SEEDS  one development scene per replicate (default none), as
+#             replicate:scene pairs, e.g. SCENE_SEEDS="42:7 24:913"; adds
+#             environment.development_scene_seed=<scene> to that replicate's runs
 #   DRY_RUN=1 print the commands without running anything
 #
 # Jobs are queued seed by seed, so all versions of a seed run side by side and
@@ -37,6 +40,7 @@ PYTHON=${PYTHON:-.venv/bin/python}
 EVAL_SEED=${EVAL_SEED:-792075}
 NUM_EVAL_TASKS=${NUM_EVAL_TASKS:-100}
 EXTRA=${EXTRA:-}
+SCENE_SEEDS=${SCENE_SEEDS:-}
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 case $MODE in
@@ -53,6 +57,12 @@ run_one() {
         N_LS) extra="approach.neutral_time_limit_s=60 approach.neutral_speed_prompt=true" ;;
         *) echo "unknown version $name" >&2; return 1 ;;
     esac
+    local pair
+    for pair in $SCENE_SEEDS; do
+        if [ "${pair%%:*}" = "$seed" ]; then
+            extra="$extra environment.development_scene_seed=${pair#*:}"
+        fi
+    done
     dir=$OUT/$name/replicate_$seed
     local cmd=("$PYTHON" experiments/run_experiment.py "mode=$MODE"
         approach=agentic approach/backend=codex_gpt6
@@ -102,7 +112,7 @@ run_one() {
     fi
 }
 export -f run_one
-export ENV OUT DRY_RUN MODE PYTHON EVAL_SEED NUM_EVAL_TASKS EXTRA
+export ENV OUT DRY_RUN MODE PYTHON EVAL_SEED NUM_EVAL_TASKS EXTRA SCENE_SEEDS
 
 for seed in $SEEDS; do
     for name in $VERSIONS; do

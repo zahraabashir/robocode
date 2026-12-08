@@ -171,6 +171,59 @@ def run_determinism_check(
     }
 
 
+def run_development_scene_check(
+    env: Any,
+    approach: Any,
+    eval_seeds: list[int],
+    *,
+    num_episodes: int,
+    timeout: float,
+) -> dict[str, Any]:
+    """Play the one development scene with the frozen policy, scored apart.
+
+    A run with ``development_scene_seed`` is scored on the held-out suite like any
+    run; this adds how its policy does on the scene the agent developed on, so a
+    policy that solves only that scene is visible. The episodes take the eval path
+    (same timeout, the step limit of the scene's count) on the evaluation env, which
+    is never restricted. They do not enter ``solve_rate``.
+    """
+    seed, count = env.development_scene
+    if seed in eval_seeds:
+        raise ValueError(f"development scene seed {seed} is also an evaluation seed")
+    episodes: list[dict[str, Any]] = []
+    for i in range(num_episodes):
+        try:
+            metrics, _, _ = run_episode_with_timeout(
+                env,
+                approach,
+                seed,
+                env.max_steps_for_count(count),
+                timeout=timeout,
+                count=count,
+            )
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+            # As in the determinism check: a crash is that episode's outcome.
+            logger.exception("Development-scene episode %d crashed", i + 1)
+            metrics = {
+                "total_reward": None,
+                "num_steps": None,
+                "solved": False,
+                "crashed": True,
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+        episodes.append(metrics)
+    solved = sum(bool(m.get("solved")) for m in episodes)
+    return {
+        "development_scene": {
+            "seed": seed,
+            "object_count": count,
+            "num_episodes": len(episodes),
+            "solve_rate": solved / len(episodes) if episodes else float("nan"),
+            "episodes": episodes,
+        }
+    }
+
+
 @hydra.main(version_base=None, config_path="conf", config_name="config")
 def _main(cfg: DictConfig) -> float | None:
     """Run all stages by default, or save development for later evaluation."""
@@ -550,6 +603,24 @@ def _run_with_environment(
             "Determinism check: %.3f agreement over %d replayed episodes",
             results["determinism_check_agreement_rate"],
             results["determinism_check_num_episodes"],
+        )
+    # A one-development-scene run also plays its development scene, scored apart.
+    development_scene = getattr(env, "development_scene", None)
+    scene_episodes = cfg.get("development_scene_episodes", 5)
+    if development_scene is not None and not approach.per_instance and scene_episodes:
+        logger.info(
+            "Playing the development scene (seed %d, count %d) %d times",
+            *development_scene,
+            scene_episodes,
+        )
+        results.update(
+            run_development_scene_check(
+                env,
+                approach,
+                eval_seeds,
+                num_episodes=scene_episodes,
+                timeout=cfg.eval_timeout,
+            )
         )
     if isinstance(env, VariableCountEnv):
         count_regimes = summarize_count_regimes(results["by_count"], env.design_counts)

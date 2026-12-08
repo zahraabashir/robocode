@@ -139,6 +139,47 @@ commands the client hides, importing or installing env code, the network and oth
 host ports, and the files on disk. The harness prints PASS or FAIL per check (exit 1 on
 any FAIL). Rerun it after changing the image, the env server or an environment.
 
+### One development scene
+
+`environment.development_scene_seed=<seed>` (strict black box only; the run refuses to
+start otherwise) keeps the agent to a single scene while it develops. It is defined for
+`VariableObjectCountEnv` families such as ClutteredRetrieval2D. A scene is fixed by its
+seed and object count: the count is `environment.development_scene_count` when set (a
+design count), otherwise the count an unpinned reset with that seed would pick.
+
+- Every development reset (no seed, that seed, or that seed with its count) rebuilds
+  the same scene. Any other seed or count is refused with one fixed message, which
+  names the scene's seed and count. This covers `reset`, `render_state` and
+  `render_policy`, including the tools' default seed.
+- Initial states and `set_state` are accepted only for states the env produced from
+  that scene (resets and steps, across all of the run's connections), so the agent can
+  retry from any state it reached, but an edited state cannot become a second scene.
+- The evaluation env is never restricted: the held-out suite is unchanged. After it,
+  the frozen policy also plays the development scene `development_scene_episodes`
+  times (default 5), recorded as `development_scene` in `results.json` and not part of
+  `solve_rate`.
+- `env_server_usage.json` records `development_scene` and, in every run (with or
+  without this setting), `sizes.scenes`: a fingerprint of each scene the agent's
+  requests built by seed (not the server's own reset at connect time). A one-scene run
+  must show exactly one; elsewhere its length is the number of different scenes the
+  agent looked at.
+
+To launch one replicate per scene seed, pair them in `experiments/pareto_queue.sh`:
+
+```bash
+ENV=clutteredretrieval2d_generalized VERSIONS=N OUT=multirun/onescene-cr2d-own \
+  EXTRA=environment.hold_out_from_synthesis=true \
+  SCENE_SEEDS="24:575 42:547 222:343 424:272 444:873" \
+  bash experiments/pareto_queue.sh
+```
+
+Add `environment.development_scene_count=10` to `EXTRA` to give every scene 10
+obstructions instead of each seed's own count. The scene seeds above are
+`np.random.default_rng(20261207).choice(1000, size=5, replace=False)`, a draw from
+the development pool 0–999; evaluation seeds are 63-bit draws from `eval_seed`, and
+the development-scene score refuses a seed that is also an evaluation seed.
+Tests: `tests/environments/test_one_development_scene.py`.
+
 `make_primitives()` rebuilds the same `primitives` dict the eval harness passes
 to `GeneratedApproach`: env-dependent primitives (currently just
 `check_action_collision`) proxy to the host over the wire, while generic ones

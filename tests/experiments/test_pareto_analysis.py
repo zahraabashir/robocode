@@ -196,6 +196,19 @@ def test_environment_named_by_matching_config_file(tmp_path: Path) -> None:
         ).read_text(encoding="utf-8")
     )
     assert analysis._environment_config_name(real) == "clutteredretrieval2d_generalized"
+    # Runs saved before the development-only settings existed still match the file,
+    # and runs that set them match it too: they never change the evaluation.
+    older = {
+        k: v
+        for k, v in real.items()
+        if k not in ("development_scene_seed", "development_scene_count")
+    }
+    one_scene = {**real, "development_scene_seed": 575, "development_scene_count": 10}
+    for settings in (older, one_scene):
+        assert (
+            analysis._environment_config_name(settings)
+            == "clutteredretrieval2d_generalized"
+        )
 
 
 def test_discovery_deduplication_and_conflicting_groups(tmp_path: Path) -> None:

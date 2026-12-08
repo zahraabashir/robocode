@@ -165,17 +165,31 @@ def _environment_config_name(
     is left out of the comparison."""
     if directory not in _ENVIRONMENT_CONFIG_CACHE:
         _ENVIRONMENT_CONFIG_CACHE[directory] = [
-            (f.stem, _without_hold_out(yaml.safe_load(f.read_text(encoding="utf-8"))))
+            (
+                f.stem,
+                _without_development_settings(
+                    yaml.safe_load(f.read_text(encoding="utf-8"))
+                ),
+            )
             for f in sorted(directory.glob("*.yaml"))
         ]
-    wanted = _without_hold_out(environment)
+    wanted = _without_development_settings(environment)
     names = [n for n, c in _ENVIRONMENT_CONFIG_CACHE[directory] if c == wanted]
     return names[0] if len(names) == 1 else None
 
 
-def _without_hold_out(config: Any) -> Any:
+# Settings that change only what the agent may reach while it develops, never the
+# evaluation episodes: they are not part of an environment's identity or its suite.
+_DEVELOPMENT_ONLY = (
+    "hold_out_from_synthesis",
+    "development_scene_seed",
+    "development_scene_count",
+)
+
+
+def _without_development_settings(config: Any) -> Any:
     if isinstance(config, dict):
-        return {k: v for k, v in config.items() if k != "hold_out_from_synthesis"}
+        return {k: v for k, v in config.items() if k not in _DEVELOPMENT_ONLY}
     return config
 
 
@@ -273,9 +287,8 @@ def measure(
     effort = backend.get("reasoning_effort") if isinstance(backend, dict) else None
     timeout = config.get("eval_timeout")
     suite = {
-        # The hold-out switch changes only what the agent may reach while it
-        # develops, never the evaluation episodes, so it is not part of the suite.
-        "environment": _without_hold_out(config.get("environment")),
+        # Development-only settings (_DEVELOPMENT_ONLY) are not part of the suite.
+        "environment": _without_development_settings(config.get("environment")),
         "eval_seed": result.get("eval_seed", config.get("eval_seed")),
         "num_eval_tasks": expected,
         "max_steps": config.get("max_steps"),

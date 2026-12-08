@@ -179,7 +179,11 @@ class _UsageCounts:
     agent reset; and ``refused``, the size each failed reset or render_state asked
     for (``"state"`` when it sent a state instead of a count). With
     ``hold_out_from_synthesis`` on, ``built`` and ``served`` must hold design
-    counts only.
+    counts only. ``scenes`` lists the fingerprint of every scene the agent's
+    requests built by seed (resets, renders and render_policy rollouts; not the
+    server's own reset at connect time), so its length is the number of different
+    scenes the agent looked at. With ``development_scene_seed`` set it must hold
+    one fingerprint, and ``development_scene`` records that scene's seed and count.
     """
 
     def __init__(self, path: Path | None) -> None:
@@ -193,6 +197,8 @@ class _UsageCounts:
         self._built: set[int] = set()
         self._served: Counter[int] = Counter()
         self._refused: Counter[str] = Counter()
+        self._scenes: set[str] = set()
+        self._development_scene: tuple[int, int] | None = None
 
     def add_connection(self) -> None:
         """Count a new client connection and write the totals."""
@@ -214,8 +220,13 @@ class _UsageCounts:
         with self._lock:
             self._sizes_seen = True
             self._built.update(env.built_counts)
+            take = getattr(env, "take_scene_fingerprints", None)
+            scenes = take() if take is not None else []
+            self._development_scene = getattr(env, "development_scene", None)
             if request is None:
+                # The server's own reset at connect time: not shown to the agent.
                 return
+            self._scenes.update(scenes)
             if ok and request.get("cmd") == "reset":
                 self._served[int(env.current_count)] += 1
             asked = _asked_size(request)
@@ -241,7 +252,11 @@ class _UsageCounts:
                 "built": sorted(self._built),
                 "served": {str(k): n for k, n in sorted(self._served.items())},
                 "refused": dict(self._refused),
+                "scenes": sorted(self._scenes),
             }
+            if self._development_scene is not None:
+                seed, count = self._development_scene
+                data["development_scene"] = {"seed": seed, "object_count": count}
         tmp = self._path.with_name(self._path.name + ".tmp")
         try:
             tmp.write_text(json.dumps(data, sort_keys=True), encoding="utf-8")
@@ -418,6 +433,9 @@ class _EnvServer(socketserver.ThreadingTCPServer):
         # per-episode limit entirely. See _StepLimit.
         self.step_limit = step_limit
         self.usage = _UsageCounts(usage_path)
+        # Fingerprints of every state a one-development-scene env produced, shared
+        # by all connections (see VariableObjectCountEnv.share_visited_states).
+        self.visited_states: set[str] = set()
 
 
 class _EnvRequestHandler(socketserver.StreamRequestHandler):
@@ -437,9 +455,13 @@ class _EnvRequestHandler(socketserver.StreamRequestHandler):
             # runner's evaluation env is built separately and is never restricted.
             if hasattr(env, "restrict_to_synthesis"):
                 env.restrict_to_synthesis()
+            if hasattr(env, "share_visited_states"):
+                env.share_visited_states(self.server.visited_states)
             # Reset once so get_state/set_state/render work before the client
-            # issues its own reset (mirrors the MCP server's env setup).
-            env.reset(seed=0)
+            # issues its own reset (mirrors the MCP server's env setup). A
+            # one-development-scene env accepts only its own seed.
+            scene = getattr(env, "development_scene", None)
+            env.reset(seed=0 if scene is None else scene[0])
         self.server.usage.add_sizes(env, None, ok=True)
         # Per-connection handle table backing the remote-object proxy (used only
         # by the devectorize/vectorize/getattr/call commands).

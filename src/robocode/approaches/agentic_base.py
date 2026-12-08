@@ -69,6 +69,13 @@ def _holds_out_from_synthesis(env_cfg: str | None) -> bool:
     return bool(json.loads(env_cfg).get("hold_out_from_synthesis", False))
 
 
+def _pins_development_scene(env_cfg: str | None) -> bool:
+    """Whether the env config keeps the agent to one development scene."""
+    if env_cfg is None:
+        return False
+    return json.loads(env_cfg).get("development_scene_seed") is not None
+
+
 class GeneratedProgramApproach(BaseApproach[_ObsType, _ActType]):
     """Base for approaches whose policy is a sandbox-agent-written program."""
 
@@ -183,6 +190,12 @@ class GeneratedProgramApproach(BaseApproach[_ObsType, _ActType]):
                 "hold_out_from_synthesis is enforced only in strict black box; set "
                 "blackbox=true blackbox_strict=true, or set the environment's "
                 "hold_out_from_synthesis=false"
+            )
+        if _pins_development_scene(env_cfg) and not blackbox_strict:
+            raise ValueError(
+                "development_scene_seed is enforced only in strict black box; set "
+                "blackbox=true blackbox_strict=true, or set the environment's "
+                "development_scene_seed=null"
             )
         if prompt_style not in PROMPT_STYLES:
             raise ValueError(
