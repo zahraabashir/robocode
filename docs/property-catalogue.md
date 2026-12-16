@@ -101,7 +101,7 @@ Adapted from the six invariants shared by DFS, BFS, Dijkstra and A\* in the Lean
 
 | ID | Kind | Property | Must? | Source |
 | --- | --- | --- | --- | --- |
-| W1 | I | **Roots.** Every `s ∈ S` is reached, with `π(s) = ⊥` and `g(s) = g0(s)`. | must | Lean inv. 1 |
+| W1 | I | **Roots.** Every `s ∈ S` is reached with `g(s) ≤ g0(s)`. A start has no parent (`π(s) = ⊥`) unless its cost improved (`g(s) < g0(s)`): with several starts, a cheaper path from one start correctly re-parents another. | must | Lean inv. 1, adapted |
 | W2 | I | **Frontier ⊆ reached.** The node of every entry in `F` is in `R`. | must | Lean inv. 2 |
 | W3 | I | **Parents reached.** For `v ∈ R \ S`: `π(v) ∈ R`. | must | Lean inv. 3 |
 | W4 | I | **Legal edges.** For `v ∈ R \ S`: `v` is a legal move from `π(v)`, i.e. `v ∈ Succ(π(v))`. | must | Lean inv. 4 |
@@ -112,7 +112,7 @@ Adapted from the six invariants shared by DFS, BFS, Dijkstra and A\* in the Lean
 | W9 | E | **Sound result.** If `result` is a path, it starts in `S`, ends in a node with `Goal`, every consecutive pair is a legal move, and it equals the π-chain of its last node, reversed. | must | all sources (soundness) |
 | W10 | E | **Honest failure.** If `result = None`, either `F` holds no live entry or the budget `B` ran out, and the reason is distinguishable. | must | — |
 | W11 | E | **Completeness.** If `result = None` because `F` emptied, then no goal is reachable from `S` under `Succ`. Follows from W7 + W10. | nice | Why3 BFS, Isabelle BFS, Lean |
-| W12 | St | **Progress.** Each step expands a node, discards a stale entry, or exits. No node is expanded twice unless its cost improved. | nice | Dijkstra variant (`|V \ X|`) |
+| W12 | St | **Progress.** Each step expands a node, discards a stale entry, or exits. No node is expanded twice unless its cost improved. Costs equal within ε count as equal (A4), so a second expansion caused by float noise is not a violation. | nice | Dijkstra variant (`|V \ X|`) |
 
 ## Layer 2, family W: variants (ordering rule)
 
@@ -131,7 +131,7 @@ A policy is tested against every variant, and the variants it satisfies identify
 | AS1 | A\* | St | The expanded entry has the minimum `f = g + h` among live entries. | Lean A\* (fringe sorted by f) |
 | AS2 | A\* | St | If `h` is consistent, the `f` values of successive expansions never decrease. | standard |
 | AS3 | A\* | I | If `h` is consistent, every expanded node has exact cost. | Why3 A\* thesis |
-| AS4 | A\* | E | If `h` is admissible, the returned path has minimum cost. | Lean `astar_is_optimal` |
+| AS4 | A\* | E | The returned path has minimum cost. Same test as UCS3; when it fails, AS0 tells whether the heuristic (inadmissible) or the loop is to blame. | Lean `astar_is_optimal` |
 | GBF1 | Greedy | St | The expanded entry has the minimum `h` among live entries. | — |
 
 Notes:
@@ -188,15 +188,20 @@ Each property must hold on correct reference programs and fail on at least one d
 | | parent set to the wrong node | W4 or W5 |
 | A\* (multi-start, goal set, stale skip) | no stale skip | W12; AS1 may still hold |
 | | inflated `h` (ω = 2) | AS0 admissibility, AS4 |
+| | city-block `h` with diagonal moves | AS0 admissibility |
 | | priority `h` only | AS1; passes GBF1 |
 | | diagonal through a blocked corner | W4 |
 | | returns `None` when the frontier still has entries | W10 |
+| Dijkstra | goal tested when generated | UCS3 |
 | RRT / RRT-Connect | no collision check on the edge | T4 |
 | | step longer than η | T6 |
 | | path assembled from the wrong tree | T9 |
+| | grows from a random node, not the nearest | T8 |
 | Reactive controller (no search) | — | L0.2 (no look-ahead); W and T not applicable |
 
 A catalogue is accepted when every reference passes, every mutant fails its listed properties, and no property fails on a correct reference.
+
+**Status (16 Dec 2026).** Implemented in `src/robocode/property_verification/` and run with `python -m robocode.property_verification.validate` (60 random grids, 25 random 2-D maps; strength 1). Every mutant fails the properties listed above, and each reference satisfies its own variant's properties. The first run found three wordings that were wrong, all now corrected: W1 (several starts), AS4 (was conditional on admissibility, so it could not fail for weighted A\*) and W12 (float noise). Some mutants are caught on only a few inputs (goal tested at generation: 3 of 58 grids; missing edge check: 5 of 25 maps), which is the limit of checking on recorded runs and an argument for bounded checking (strength 2).
 
 ## Open questions
 
