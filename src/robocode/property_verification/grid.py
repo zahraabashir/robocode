@@ -130,6 +130,12 @@ def fewest_moves_from_starts(problem: GridProblem) -> dict[Cell, int]:
     return depth
 
 
+def distance_to_goal(problem: GridProblem, cell: Cell) -> float:
+    """Straight-line distance from ``cell`` to the nearest goal: the measure of
+    progress the one-step choice programs score predicted states with."""
+    return min(math.hypot(cell[0] - gx, cell[1] - gy) for gx, gy in problem.goals)
+
+
 def euclidean_heuristic(problem: GridProblem) -> Heuristic:
     """Straight-line distance to the nearest goal: consistent on these grids."""
     goals = tuple(problem.goals)

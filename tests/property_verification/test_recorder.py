@@ -1,6 +1,6 @@
 """Tests for the loop-checkpoint recorder."""
 
-from robocode.property_verification.recorder import loop_lines, record
+from robocode.property_verification.recorder import loop_lines, record, record_calls
 
 
 def _count(n):
@@ -68,3 +68,22 @@ def test_function_without_loop_is_rejected():
     except ValueError:
         return
     raise AssertionError("expected ValueError")
+
+
+def _score(cell):
+    return cell[0] + cell[1]
+
+
+def _pick(cells):
+    return min(cells, key=_score)
+
+
+def test_record_calls_logs_arguments_and_results():
+    """Every call to a watched function is logged with its arguments and result."""
+    trace = record_calls(_pick, [(2, 2), (0, 1), (1, 3)], watch={"scorer": _score})
+    assert trace.returned and trace.result == (0, 1)
+    assert [(c.args["cell"], c.returned) for c in trace.calls["scorer"]] == [
+        ((2, 2), 4),
+        ((0, 1), 1),
+        ((1, 3), 4),
+    ]

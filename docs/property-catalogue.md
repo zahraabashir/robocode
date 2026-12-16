@@ -11,8 +11,9 @@ The catalogue lists the properties a search inside an agent-written policy shoul
 
 ## Scope
 
-The two families cover every search found in the 20 CR2D policies of Pareto round 1, including the five loops the analyzer could not read: four A\* loops and one bidirectional RRT-Connect. Other environments may need more families. Anything outside them gets Layer 0 only and is reported as uncovered.
+W and T cover every search found in the 20 CR2D policies of Pareto round 1, including the five loops the analyzer could not read: four A\* loops and one bidirectional RRT-Connect. O covers one-step look-ahead, which counts as search (decided 16 Dec 2026). Other environments may need more families. Anything outside them gets Layer 0 only and is reported as uncovered.
 
+- **O: one-step choice**: scores the predicted states of the current options and takes the best (look-ahead depth 1);
 - **W: worklist search** over discrete nodes (BFS, DFS, Dijkstra/uniform cost, A\*, greedy best-first);
 - **T: sampling trees** over continuous points (RRT, RRT-Connect).
 
@@ -47,10 +48,10 @@ Each property can be checked at one of three strengths. The catalogue says what 
 
 **Decision (criterion):**
 
-- **must-have**: the property is needed to justify the claim "this code is a search that builds a valid plan from the start in the policy's own model";
+- **must-have**: the property is needed to justify the claim "this code is a search that builds a valid plan from the start in the policy's own model" (for one-step choice, the plan is the chosen next state);
 - **nice-to-have**: the property identifies *which* search (the variant), or gives optimality or completeness guarantees.
 
-A policy that fails a must-have property is reported as "search-like, with violations", never as "not a search".
+A policy that fails a must-have property is reported as "search-like, with violations", never as "not a search". The one exception is L0.2: a decision that compares no predicted states does not look ahead, so it is not a search.
 
 ---
 
@@ -92,8 +93,43 @@ A policy that fails a must-have property is reported as "search-like, with viola
 | ID | Kind | Property | Must? | Source |
 | --- | --- | --- | --- | --- |
 | L0.1 | E | **Termination.** The loop exits after finitely many iterations: on budget, on an empty frontier, or on reaching the goal. | must | standard (total correctness) |
-| L0.2 | I | **Look-ahead.** The search considers states other than the current one: at least one node besides the roots is reached. | must | our definition of planning |
+| L0.2 | E | **Look-ahead.** The decision depends on *comparing* at least two predicted future states by a measure of progress or cost: a heuristic, a cost, a reward, or whether the state is a goal. Checking whether one predicted state is free or collision-free does not count, and neither does trying moves in a fixed order until one is free. | must | our definition of planning (16 Dec 2026) |
 | L0.3 | 2-run | **Plan use.** Editing the search result changes the action. *Tested empirically (A1); not part of the formal checks.* | must | analyzer interventions |
+
+**How L0.2 is checked in each family.**
+
+- **O:** O1 and O3 below: at least two predicted next states were scored, and the best one was chosen.
+- **W:** a node besides the roots was selected from the frontier (compared by the frontier's order and goal-tested), or a path to a non-root goal was returned. A search that only generated the roots' neighbours and stopped (a stuck search) compared nothing and fails.
+- **T:** a node besides the roots was added (each new node is goal-tested against the goal region).
+
+L0.2 is not applicable when the current state has fewer than two legal moves, since there is no choice to make.
+
+**Depth and effort are scored, not checked.** L0.2 says whether a decision looks ahead. How far it looks (depth: 1 for one-step choice, the parent-chain length for W and T) and how much it compares (predicted states compared) are measurements for the scoring step. One-step look-ahead therefore counts as search with a low score. This differs from the old analyzer, whose effort M = expanded nodes − 1 gives one-step look-ahead zero.
+
+| Example | Predicts future states? | Compares them by progress or cost? | Search? |
+| --- | --- | --- | --- |
+| Move in the direction of the goal | no | — | no |
+| Move towards the goal; turn while the next cell is blocked | yes, one at a time | no, a feasibility check only | no |
+| Try moves in a fixed order; take the first free one | yes, several | no, a fixed order plus feasibility | no |
+| Score every legal next cell by distance to the goal; take the best | yes | yes | yes, depth 1 |
+| BFS, A\*, RRT | yes | yes | yes, depth > 1 |
+
+## Layer 1, family O: one-step choice
+
+The policy predicts the next state of each candidate action with its own model (A3), scores the predicted states with a measure of progress or cost, and takes the best. It usually has no loop (e.g. `min(neighbors(here), key=score)`), so the mapping names the scoring function instead of a frontier.
+
+| Word | Meaning |
+| --- | --- |
+| `x` | the current state |
+| `Succ(x)` | the legal next states, in the policy's own model |
+| `score` | the policy's measure of progress or cost; lower is better unless the mapping says otherwise |
+| `chosen` | the next state the decision leads to |
+
+| ID | Kind | Property | Must? |
+| --- | --- | --- | --- |
+| O1 | E | **Compares.** At least two predicted next states in `Succ(x)` were scored. | must |
+| O2 | E | **Legal candidates.** Every scored state other than `x` is in `Succ(x)`. | must |
+| O3 | E | **Best chosen.** `chosen` is a scored candidate with the best score (ties allowed). | must |
 
 ## Layer 1, family W: worklist search
 
@@ -197,11 +233,13 @@ Each property must hold on correct reference programs and fail on at least one d
 | | step longer than η | T6 |
 | | path assembled from the wrong tree | T9 |
 | | grows from a random node, not the nearest | T8 |
-| Reactive controller (no search) | — | L0.2 (no look-ahead); W and T not applicable |
+| One-step choice (scores every legal next cell, takes the best) | takes the worst-scored candidate | O3 |
+| | scores cells through walls | O2 |
+| Non-search controls: move towards the goal; turn while blocked; fixed-order fallback | — (correct, but not search) | L0.2, on every input with a choice |
 
 A catalogue is accepted when every reference passes, every mutant fails its listed properties, and no property fails on a correct reference.
 
-**Status (16 Dec 2026).** Implemented in `src/robocode/property_verification/` and run with `python -m robocode.property_verification.validate` (60 random grids, 25 random 2-D maps; strength 1). Every mutant fails the properties listed above, and each reference satisfies its own variant's properties. The first run found three wordings that were wrong, all now corrected: W1 (several starts), AS4 (was conditional on admissibility, so it could not fail for weighted A\*) and W12 (float noise). Some mutants are caught on only a few inputs (goal tested at generation: 3 of 58 grids; missing edge check: 5 of 25 maps), which is the limit of checking on recorded runs and an argument for bounded checking (strength 2).
+**Status (16 Dec 2026).** Implemented in `src/robocode/property_verification/` and run with `python -m robocode.property_verification.validate` (60 random grids, 25 random 2-D maps; strength 1). Every mutant fails the properties listed above, and each reference satisfies its own variant's properties. The first run found three wordings that were wrong, all now corrected: W1 (several starts), AS4 (was conditional on admissibility, so it could not fail for weighted A\*) and W12 (float noise). Some mutants are caught on only a few inputs (goal tested at generation: 3 of 58 grids; missing edge check: 5 of 25 maps), which is the limit of checking on recorded runs and an argument for bounded checking (strength 2). Family O and the new L0.2 were added and validated the same day: the one-step look-ahead passes every O property, both O mutants are caught, and the three non-search controls fail L0.2 on all 56 grids where the start has a choice.
 
 ## Open questions
 

@@ -472,14 +472,3 @@ def greedy(problem: GridProblem, max_iters: int = 10_000) -> Path:
                 parent[w] = v
                 heapq.heappush(frontier, (h(w), w))
     return None if found is None else _trace_back(parent, found)
-
-
-# ------------------------------------------------------------------ Reactive
-
-
-def reactive_step(problem: GridProblem) -> Cell | None:
-    """A reactive controller: one move towards the nearest goal, no search loop."""
-    h = euclidean_heuristic(problem)
-    here = problem.starts[0][0]
-    options = sorted(problem.neighbors(here), key=lambda move: h(move[0]))
-    return options[0][0] if options else None

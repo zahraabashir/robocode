@@ -19,16 +19,19 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable
 
+from robocode.property_verification import choice
+from robocode.property_verification import choice_programs as cp
 from robocode.property_verification import tree, tree_programs, worklist
 from robocode.property_verification import worklist_programs as wp
 from robocode.property_verification.grid import (
+    distance_to_goal,
     euclidean_heuristic,
     manhattan_heuristic,
     random_grid_suite,
     scaled_heuristic,
 )
 from robocode.property_verification.plane import random_plane_suite
-from robocode.property_verification.recorder import loop_lines, record
+from robocode.property_verification.recorder import record, record_calls
 from robocode.property_verification.verdict import Verdict
 
 QUEUE = worklist.WMapping()
@@ -37,6 +40,7 @@ HEAP_FG = worklist.WMapping(
     cost="cost", node_at=2, g_at=1, heuristic=euclidean_heuristic
 )
 GREEDY = worklist.WMapping(node_at=1, heuristic=euclidean_heuristic)
+SCORER = choice.OMapping(scorer=distance_to_goal)
 RRT = tree.TMapping()
 CONNECT = tree.TMapping(single=None, trees="trees", active="active")
 
@@ -58,6 +62,7 @@ class Program:
     expect_pass: frozenset[str] = frozenset()
     owner: Callable[..., Any] | None = None
     note: str = ""
+    control: bool = False
 
 
 def _w(name: str, func: Callable[..., Any], mapping: Any, **kwargs: Any) -> Program:
@@ -99,14 +104,6 @@ WORKLIST_PROGRAMS = (
         expect_pass=frozenset({"AS0a", "AS1", "AS4"}),
     ),
     _w("greedy", wp.greedy, GREEDY, reference=True, expect_pass=frozenset({"GBF1"})),
-    _w(
-        "reactive",
-        wp.reactive_step,
-        QUEUE,
-        reference=True,
-        expect_fail=_groups("L0.2"),
-        note="no search loop: L0.2 fails, everything else does not apply",
-    ),
     _w(
         "bfs_lifo",
         wp.bfs_lifo,
@@ -249,6 +246,58 @@ TREE_PROGRAMS = (
 )
 
 
+def _o(name: str, func: Callable[..., Any], **kwargs: Any) -> Program:
+    return Program(name, "O", func, SCORER, **kwargs)
+
+
+CHOICE_PROGRAMS = (
+    _o("one_step_lookahead", cp.one_step_lookahead, reference=True),
+    _o("one_step_worst", cp.one_step_worst, reference=False, expect_fail=_groups("O3")),
+    _o(
+        "one_step_through_walls",
+        cp.one_step_through_walls,
+        reference=False,
+        expect_fail=_groups("O2"),
+    ),
+    _o(
+        "reactive",
+        cp.reactive,
+        reference=True,
+        control=True,
+        expect_fail=_groups("L0.2"),
+        note="predicts nothing",
+    ),
+    _o(
+        "feasibility_turn",
+        cp.feasibility_turn,
+        reference=True,
+        control=True,
+        expect_fail=_groups("L0.2"),
+        note="checks whether the next cell is free, compares nothing",
+    ),
+    _o(
+        "fixed_order",
+        cp.fixed_order,
+        reference=True,
+        control=True,
+        expect_fail=_groups("L0.2"),
+        note="takes the first legal move in a fixed order",
+    ),
+)
+
+ALL_PROGRAMS = WORKLIST_PROGRAMS + TREE_PROGRAMS + CHOICE_PROGRAMS
+FAMILY_CHECKS: dict[str, Any] = {
+    "W": worklist.CHECKS,
+    "T": tree.CHECKS,
+    "O": choice.CHECKS,
+}
+FAMILY_MUST: dict[str, frozenset[str]] = {
+    "W": worklist.MUST_HAVE,
+    "T": tree.MUST_HAVE,
+    "O": choice.MUST_HAVE,
+}
+
+
 @dataclass
 class Tally:
     """Outcomes of one property on one program across the suite."""
@@ -271,30 +320,20 @@ class Tally:
         return "✓" if passes else "–"
 
 
-def has_search_loop(program: Program) -> bool:
-    """Whether step 4 (locating the search) finds a loop to map."""
-    try:
-        loop_lines(program.owner or program.func)
-    except ValueError:
-        return False
-    return True
-
-
 def run_program(program: Program, problems: list[Any]) -> dict[str, Tally]:
     """Check every property of the program's family on every problem."""
-    checks = worklist.CHECKS if program.family == "W" else tree.CHECKS
+    checks = FAMILY_CHECKS[program.family]
     tallies = {pid: Tally() for pid in checks}
     for index, problem in enumerate(problems):
-        if program.family == "W" and not has_search_loop(program):
-            program.func(problem)
-            tallies["L0.1"].add(Verdict("pass"), f"input {index}")
-            tallies["L0.2"].add(
-                Verdict("fail", "no search loop located"), f"input {index}"
+        run: Any
+        if program.family == "O":
+            calls = record_calls(
+                program.func, problem, watch={"scorer": program.mapping.scorer}
             )
-            continue
-        if program.family == "W":
+            run = choice.build_run(calls, problem, program.mapping)
+        elif program.family == "W":
             trace = record(program.func, problem, owner=program.owner)
-            run: Any = worklist.build_run(trace, problem, program.mapping)
+            run = worklist.build_run(trace, problem, program.mapping)
         else:
             trace = record(program.func, problem, index, owner=program.owner)
             run = tree.build_run(trace, problem, program.mapping)
@@ -311,7 +350,7 @@ def _expected(program: Program) -> frozenset[str]:
 
 def compare(program: Program, tallies: dict[str, Tally]) -> list[str]:
     """Differences between the outcome and the catalogue's predictions."""
-    must = worklist.MUST_HAVE if program.family == "W" else tree.MUST_HAVE
+    must = FAMILY_MUST[program.family]
     failed = {pid for pid, t in tallies.items() if t.counts["fail"]}
     notes = []
     for group in program.expect_fail:
@@ -323,7 +362,7 @@ def compare(program: Program, tallies: dict[str, Tally]) -> list[str]:
         notes.append(
             f"UNEXPECTED: {pid} was expected to hold. {tallies[pid].first_failure}"
         )
-    if program.reference:
+    if program.reference and not program.control:
         for pid in sorted((must - program.expect_pass - _expected(program)) & failed):
             notes.append(
                 f"REFERENCE FAILS MUST-HAVE {pid}. {tallies[pid].first_failure}"
@@ -344,7 +383,9 @@ def _matrix(
     rule = "| --- |" + " --- |" * len(ids)
     rows = []
     for program in programs:
-        kind = "ref" if program.reference else "mutant"
+        kind = (
+            "control" if program.control else "ref" if program.reference else "mutant"
+        )
         cells = " | ".join(results[program.name][pid].cell for pid in ids)
         rows.append(f"| {program.name} ({kind}) | {cells} |")
     return "\n".join([header, rule, *rows])
@@ -362,8 +403,8 @@ def main(argv: list[str] | None = None) -> None:
     planes = random_plane_suite(args.seed, args.planes)
     results: dict[str, dict[str, Tally]] = {}
     findings: dict[str, list[str]] = {}
-    for program in WORKLIST_PROGRAMS + TREE_PROGRAMS:
-        problems: list[Any] = list(grids) if program.family == "W" else list(planes)
+    for program in ALL_PROGRAMS:
+        problems: list[Any] = list(planes) if program.family == "T" else list(grids)
         results[program.name] = run_program(program, problems)
         findings[program.name] = compare(program, results[program.name])
         print(f"{program.name}: {len(findings[program.name])} finding(s)", flush=True)
@@ -374,6 +415,7 @@ def main(argv: list[str] | None = None) -> None:
         "",
         f"Inputs: {args.grids} random grids, {args.planes} random planes, "
         f"seed {args.seed}.",
+        "Controls are correct programs that are not search; they must fail L0.2.",
         "Cells: ✓ held on every input where it applied; "
         "✗ k/n failed on k of the n inputs where it applied; – never applied.",
         "",
@@ -389,10 +431,14 @@ def main(argv: list[str] | None = None) -> None:
         "",
         _matrix(TREE_PROGRAMS, results, t_ids),
         "",
+        "## One-step choice and non-search controls",
+        "",
+        _matrix(CHOICE_PROGRAMS, results, list(choice.CHECKS)),
+        "",
         "## Differences from the catalogue's predictions",
         "",
     ]
-    for program in WORKLIST_PROGRAMS + TREE_PROGRAMS:
+    for program in ALL_PROGRAMS:
         if findings[program.name]:
             lines.append(f"**{program.name}**")
             lines.extend(f"- {note}" for note in findings[program.name])

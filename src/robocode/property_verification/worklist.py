@@ -246,11 +246,22 @@ def l0_termination(run: WRun) -> Verdict:
 
 
 def l0_lookahead(run: WRun) -> Verdict:
-    """L0.2: some node besides the roots is reached (as written in the catalogue)."""
+    """L0.2 for worklist search: a predicted state besides the roots was evaluated.
+
+    Either a non-root node was selected from the frontier (compared by the frontier's
+    order and goal-tested), or the search returned a path to a non-root goal it found
+    while generating successors. A search that only generated the roots' neighbours
+    (a stuck search) compared nothing. Not applicable when no root has a legal move.
+    """
     roots = run.problem.start_cells
-    if any(node not in roots for node in run.final.parent):
+    if not any(run.problem.neighbors(root) for root in roots):
+        return NA
+    if any(entry.node not in roots for _, _, entry in _selection_steps(run)):
         return ok()
-    return fail("no node besides the roots was reached")
+    result = run.trace.result if run.trace.returned else None
+    if result and tuple(result[-1]) not in roots:
+        return ok()
+    return fail("no predicted state besides the roots was evaluated")
 
 
 # ---------------------------------------------------------------- Layer 1

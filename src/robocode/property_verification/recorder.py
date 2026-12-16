@@ -7,7 +7,12 @@ where ``break`` and ``return`` inside the loop end up. The snapshot also says ho
 many times the first loop nested inside the search loop (the successor loop) ran
 its header since the previous snapshot: zero means the step expanded nothing.
 
-Nothing in the recorded program is changed; recording uses ``sys.settrace``.
+``record_calls`` is the second recorder, for decisions without a loop (one-step
+choice): it logs every call to the functions it is told to watch, such as the
+policy's scoring function, with their arguments and return values.
+
+Nothing in the recorded program is changed; recording uses ``sys.settrace`` and
+``sys.setprofile``.
 """
 
 from __future__ import annotations
@@ -175,4 +180,54 @@ def record(
         sys.settrace(previous)
     if trace.error is not None and trace.snapshots and trace.snapshots[-1].at_exit:
         trace.snapshots.pop()
+    return trace
+
+
+@dataclass
+class Call:
+    """One call to a watched function: its arguments and what it returned."""
+
+    args: dict[str, Any]
+    returned: Any
+
+
+@dataclass
+class CallTrace:
+    """Calls to watched functions made while ``func`` ran, by watch name."""
+
+    calls: dict[str, list[Call]] = field(default_factory=dict)
+    result: Any = None
+    returned: bool = False
+    error: str | None = None
+
+
+def record_calls(
+    func: Callable[..., Any],
+    *args: Any,
+    watch: dict[str, Callable[..., Any]],
+    skip: frozenset[str] = frozenset({"problem", "rng"}),
+    **kwargs: Any,
+) -> CallTrace:
+    """Call ``func(*args, **kwargs)`` and log every call to the watched functions."""
+    codes = {target.__code__: name for name, target in watch.items()}
+    trace = CallTrace(calls={name: [] for name in watch})
+    pending: dict[int, tuple[str, dict[str, Any]]] = {}
+
+    def profiler(frame: types.FrameType, event: str, arg: Any) -> None:
+        if event == "call" and frame.f_code in codes:
+            pending[id(frame)] = (codes[frame.f_code], _copy(frame.f_locals, skip))
+        elif event == "return" and id(frame) in pending:
+            name, values = pending.pop(id(frame))
+            trace.calls[name].append(Call(values, _copy_value(arg)))
+
+    previous = sys.getprofile()
+    sys.setprofile(profiler)
+    try:
+        result = func(*args, **kwargs)
+        trace.result = _copy_value(result)
+        trace.returned = True
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+        trace.error = repr(exc)
+    finally:
+        sys.setprofile(previous)
     return trace
