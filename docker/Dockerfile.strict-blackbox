@@ -12,6 +12,9 @@ ARG OPENCODE_VERSION=latest
 ARG CODEX_VERSION=0.153.4
 ARG USER_UID=1000
 ARG USER_GID=1000
+# Pinned physics simulators for prompt version N_I; empty for the standard strict
+# image. Set by docker/build_strict_blackbox.sh.
+ARG SIMULATOR_PACKAGES=""
 
 RUN if [ "$USER_GID" != "1000" ] && ! getent group "$USER_GID" >/dev/null; then \
         groupmod --gid "$USER_GID" node; \
@@ -38,7 +41,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 RUN python3.11 -m venv /opt/robocode-strict \
     && /opt/robocode-strict/bin/pip install --no-cache-dir \
-        numpy==1.26.4 scipy==1.14.0
+        numpy==1.26.4 scipy==1.14.0 ${SIMULATOR_PACKAGES}
 
 # Remove installer and base-image Python packages after the numerical wheels
 # are installed. An agent can add any readable package directory to sys.path.

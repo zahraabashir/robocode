@@ -80,8 +80,8 @@ from robocode.utils.sandbox import (
     agent_stdin,
 )
 from robocode.utils.strict_blackbox import (
-    STRICT_BLACKBOX_IMAGE,
     STRICT_BLACKBOX_PYTHON,
+    strict_blackbox_image,
 )
 from robocode.utils.telemetry import container_launch
 
@@ -539,6 +539,8 @@ class DockerSandboxConfig(SandboxConfig):
     docker_image: str = _DEFAULT_IMAGE
     # Strict blackbox runs use the dependency-clean image instead of docker_image.
     blackbox_strict: bool = False
+    # Use the strict image that also has the physics simulators (prompt version N_I).
+    simulators: bool = False
     # The container reaches host-loopback services (env server, local model
     # server) via the gateway, mapped to this name by --add-host.
     local_model_host: str = "host.docker.internal"
@@ -740,7 +742,11 @@ async def run_agent_in_docker_sandbox(
                 (config.sandbox_dir / "env_spaces.json").read_text(encoding="utf-8")
             )
             env_server_port = int(metadata["port"])
-        docker_image = STRICT_BLACKBOX_IMAGE if strict_blackbox else config.docker_image
+        docker_image = (
+            strict_blackbox_image(config.simulators)
+            if strict_blackbox
+            else config.docker_image
+        )
         docker_python = container_python(strict_blackbox)
         mcp_python = docker_python
         docker_cmd = _docker_run_prefix(

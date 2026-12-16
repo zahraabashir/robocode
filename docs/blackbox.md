@@ -488,6 +488,43 @@ and with both off the prompt is byte-identical to the plain neutral one.
 - Both settings require `prompt_style=neutral`; the legacy prompt has its own
   time-limit sentence (`search_advice_prompt` controls its advice clause).
 
+### Letting the program import a simulator (N_I)
+
+The plain neutral prompt (N) rules simulators out in two places: it says that "No
+environment, simulator, robotics, or geometry libraries are installed either.", and its
+import list has only the standard library, NumPy and SciPy. The image and the scoring
+check enforce the same thing. `approach.simulators=true` changes all of it at once, and
+is a separate prompt version, N_I:
+
+| | N | N_I |
+|---|---|---|
+| sentence about libraries | "No environment, simulator, robotics, or geometry libraries are installed either." | "The physics simulators `pymunk`, `Box2D`, `pybullet`, and `mujoco` are installed." |
+| packages in the import list | `numpy`, `scipy` | those and the four simulators |
+| image | `robocode-strict-blackbox` | `robocode-strict-blackbox-simulators` |
+| import check before scoring | NumPy, SciPy | those and the four simulators |
+
+```bash
+bash docker/build_strict_blackbox.sh simulators
+uv sync --extra develop --extra virtualtools --extra simulators
+ENV=virtual_tools VERSIONS=N_I SEEDS="42 24 1 2 3" OUT=multirun/vtg-import-sim \
+    EVAL_SEED=0 NUM_EVAL_TASKS=28 bash experiments/pareto_queue.sh
+```
+
+- The prompt does not recommend using a simulator. With the setting off, it is
+  byte-identical to N.
+- The sandbox has no internet access and no pip, so the program can import only what
+  the image holds. Opening the network would expose the Virtual Tools repository, which
+  contains the held-out levels.
+- The image and the scoring host must have the same versions (`STRICT_SIMULATORS` in
+  [strict_blackbox.py](../src/robocode/utils/strict_blackbox.py)); a run stops at once
+  if the host differs.
+- pymunk wraps a fork of Chipmunk, and the Virtual Tools game runs Chipmunk-JS, so on
+  `virtual_tools` it is a close relative of the environment's own engine. Box2D is a
+  different 2D engine; PyBullet and MuJoCo are 3D.
+- It needs `prompt_style=neutral` and `container_backend=docker`. The packages have
+  Linux wheels for x86-64; on an ARM host some would have to build from source, which
+  is untested.
+
 ## Red-teaming strict blackbox
 
 Build the strict image, then run its dedicated live adversarial suite:

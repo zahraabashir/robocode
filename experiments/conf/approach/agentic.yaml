@@ -30,3 +30,10 @@ prompt_style: legacy
 #   to select each action."
 neutral_time_limit_s: null
 neutral_speed_prompt: false
+# true (prompt version N_I; prompt_style=neutral on docker only): the physics
+# simulators pymunk, Box2D, pybullet and mujoco are installed and the program may
+# import them. Replaces the prompt's "no simulator is installed" sentence, extends the
+# import allowlist in the prompt and in the scoring check, and runs the agent in the
+# image from `bash docker/build_strict_blackbox.sh simulators`. The scoring host needs
+# them too: `uv sync --extra simulators`.
+simulators: false

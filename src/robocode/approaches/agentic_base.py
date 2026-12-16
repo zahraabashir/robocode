@@ -50,6 +50,7 @@ from robocode.utils.sandbox_types import (
     SandboxResult,
     resolve_container_backend,
 )
+from robocode.utils.strict_blackbox import check_host_simulators
 
 logger = logging.getLogger(__name__)
 
@@ -102,6 +103,7 @@ class GeneratedProgramApproach(BaseApproach[_ObsType, _ActType]):
         prompt_style: str = "legacy",
         neutral_time_limit_s: float | None = None,
         neutral_speed_prompt: bool = False,
+        simulators: bool = False,
         **kwargs: Any,
     ) -> None:
         super().__init__(
@@ -232,6 +234,19 @@ class GeneratedProgramApproach(BaseApproach[_ObsType, _ActType]):
                     eval_timeout,
                     NEUTRAL_MIN_EVAL_TIMEOUT_S,
                 )
+        self._simulators = simulators
+        if simulators:
+            if not self._neutral:
+                raise ValueError(
+                    "simulators=true is defined for prompt_style=neutral only; the "
+                    "legacy prompt says that no simulator is installed"
+                )
+            if self._container_backend != "docker":
+                raise ValueError(
+                    "simulators=true needs the strict Docker image that has them; use "
+                    "container_backend=docker"
+                )
+            check_host_simulators()
         self._generated: Any = None
         # Native binaries moved out of the sandbox before scoring because the host
         # cannot load them (see robocode.utils.native_binaries); None until loaded.
@@ -343,6 +358,7 @@ class GeneratedProgramApproach(BaseApproach[_ObsType, _ActType]):
             mcp_tools=self._mcp_tools,
             backend_name=backend_name,
             dict_obs=self._dict_obs,
+            simulators=self._simulators,
         )
         system_prompt = prompts.build_neutral_system_prompt(
             backend_name=backend_name,
@@ -390,6 +406,7 @@ class GeneratedProgramApproach(BaseApproach[_ObsType, _ActType]):
                 telemetry=self._telemetry,
                 blackbox_strict=self._blackbox_strict,
                 neutral_prompt=self._neutral,
+                simulators=self._simulators,
             )
             sandbox_logger = logging.getLogger("robocode.utils.docker_sandbox")
         elif self._container_backend == "apptainer":
@@ -490,6 +507,7 @@ class GeneratedProgramApproach(BaseApproach[_ObsType, _ActType]):
             self._state_space,
             self._primitives,
             strict_imports=self._blackbox_strict,
+            simulators=self._simulators,
         )
         self.set_aside_native_binaries = list_set_aside_native_binaries(path.parent)
 

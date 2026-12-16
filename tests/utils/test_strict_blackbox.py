@@ -7,6 +7,7 @@ import json
 import shutil
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +19,7 @@ from omegaconf import DictConfig
 from robocode import prompts
 from robocode.approaches.agentic_approach import AgenticApproach
 from robocode.environments.kinder_geom2d_env import KinderGeom2DEnv
+from robocode.utils import strict_blackbox
 from robocode.utils.apptainer_sandbox import _DEFAULT_STRICT_SIF
 from robocode.utils.backends import DEFAULT_BACKEND_CFG
 from robocode.utils.docker_sandbox import (
@@ -32,10 +34,15 @@ from robocode.utils.episode import load_generated_approach
 from robocode.utils.strict_blackbox import (
     STRICT_ALLOWED_PACKAGES,
     STRICT_BLACKBOX_PYTHON,
+    STRICT_SIMULATORS,
     StrictImportError,
+    check_host_simulators,
     check_strict_imports,
     strict_allowlist_description,
+    strict_blackbox_image,
 )
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
 
 _ENV_CFG = '{"_target_": "unused.ForValidation"}'
 _RENDER_ENV_CFG = {
@@ -453,6 +460,40 @@ def test_strict_imports_accept_stdlib_allowed_packages_and_siblings(
         "class GeneratedApproach:\n    pass\n",
     )
     assert check_strict_imports(entry) == {"numpy", "scipy"}
+
+
+def test_simulators_extend_the_allowlist_only_when_enabled(tmp_path: Path) -> None:
+    """The four simulators pass when the run has them; other packages never do."""
+    source = "".join(f"import {name}\n" for name in STRICT_SIMULATORS)
+    entry = _write(tmp_path, "approach.py", source)
+    assert check_strict_imports(entry, simulators=True) == set(STRICT_SIMULATORS)
+    with pytest.raises(StrictImportError) as error:
+        check_strict_imports(entry)
+    for name in STRICT_SIMULATORS:
+        assert f"import {name}" in str(error.value)
+    entry = _write(tmp_path, "approach.py", "import pymunk\nimport kinder\n")
+    with pytest.raises(StrictImportError, match="import kinder") as error:
+        check_strict_imports(entry, simulators=True)
+    assert "import pymunk" not in str(error.value)
+
+
+def test_simulator_pins_agree(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Image build, pyproject and constants pin the same versions; the host matches."""
+    pins = [f"{dist}=={version}" for dist, version in STRICT_SIMULATORS.values()]
+    script = (_REPO_ROOT / "docker" / "build_strict_blackbox.sh").read_text(
+        encoding="utf-8"
+    )
+    assert f'SIMULATOR_PACKAGES="{" ".join(pins)}"' in script
+    assert "TAG+=-simulators" in script
+    pyproject = tomllib.loads(
+        (_REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    )
+    assert pyproject["project"]["optional-dependencies"]["simulators"] == pins
+    assert strict_blackbox_image() == _STRICT_IMAGE
+    assert strict_blackbox_image(simulators=True) == f"{_STRICT_IMAGE}-simulators"
+    monkeypatch.setattr(strict_blackbox.metadata, "version", lambda _name: "0")
+    with pytest.raises(RuntimeError, match=r"mujoco 3.3.7 \(found: 0\)"):
+        check_host_simulators()
 
 
 @pytest.mark.parametrize(

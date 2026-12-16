@@ -152,6 +152,7 @@ def load_generated_approach(
     primitives: dict[str, Any],
     *,
     strict_imports: bool = False,
+    simulators: bool = False,
 ) -> Any:
     """Load a ``GeneratedApproach`` class from the given file.
 
@@ -163,6 +164,7 @@ def load_generated_approach(
     With ``strict_imports`` (strict blackbox), the program and its sibling modules
     are first checked against :func:`check_strict_imports`, so a program written
     without domain dependencies cannot pick them up from the host at scoring time.
+    ``simulators`` says that its run had the simulator packages and may import them.
 
     Native binaries in the policy's directory that were built for another OS (a
     Linux container's ``.so`` on a macOS host) are moved aside first, so a policy
@@ -182,7 +184,7 @@ def load_generated_approach(
     if strict_imports:
         # sys.modules wins over sys.path.  Reject a local module that would be
         # silently replaced by an already-loaded host module during scoring.
-        check_strict_imports(path, reject_cached_siblings=True)
+        check_strict_imports(path, reject_cached_siblings=True, simulators=simulators)
     set_aside_foreign_native_binaries(path.parent)
     _LOADED_GENERATED_ROOT = path.parent
     sandbox_dir = str(_LOADED_GENERATED_ROOT)

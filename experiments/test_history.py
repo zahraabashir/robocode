@@ -850,6 +850,7 @@ def replay_one(args: argparse.Namespace) -> None:
         env.observation_space,
         {},
         strict_imports=strict,
+        simulators=bool(config.get("approach", {}).get("simulators", False)),
     )
 
     class Loaded(BaseApproach):  # pylint: disable=too-few-public-methods

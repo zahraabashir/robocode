@@ -21,6 +21,7 @@ from __future__ import annotations
 import ast
 import logging
 import sys
+from importlib import metadata
 from pathlib import Path
 from types import ModuleType
 
@@ -29,6 +30,18 @@ logger = logging.getLogger(__name__)
 # What the strict image installs beyond the standard library. The prompt, the
 # Dockerfile, and the rejection message all describe exactly this set.
 STRICT_ALLOWED_PACKAGES: frozenset[str] = frozenset({"numpy", "scipy"})
+
+# The physics simulators prompt version N_I adds (``approach.simulators=true``): import
+# name -> (distribution, version). The image built for it and the host that scores the
+# program install the same ones; ``docker/build_strict_blackbox.sh simulators`` and the
+# ``simulators`` extra in pyproject.toml pin them too. The prompt names them in this
+# order. PyBullet comes from the distribution KinDER uses, which is not ARM-only.
+STRICT_SIMULATORS: dict[str, tuple[str, str]] = {
+    "pymunk": ("pymunk", "7.1.0"),
+    "Box2D": ("Box2D", "2.3.10"),
+    "pybullet": ("pybullet-arm64", "3.2.8"),
+    "mujoco": ("mujoco", "3.3.7"),
+}
 
 # Standard-library modules that import by name at run time.
 _DYNAMIC_IMPORT_MODULES: frozenset[str] = frozenset({"importlib", "runpy"})
@@ -43,9 +56,41 @@ class StrictImportError(ValueError):
     """A strict-blackbox program imports something outside its allowlist."""
 
 
-def strict_allowlist_description() -> str:
+def strict_blackbox_image(simulators: bool = False) -> str:
+    """The strict image's Docker tag; *simulators* selects the variant with them."""
+    return STRICT_BLACKBOX_IMAGE + ("-simulators" if simulators else "")
+
+
+def check_host_simulators() -> None:
+    """Raise unless the host has each simulator in the version the image has.
+
+    The program is written against the image's copies and scored with the host's, so a
+    missing or different one would fail, or change, the program only after the run.
+    """
+    problems = []
+    for distribution, expected in STRICT_SIMULATORS.values():
+        try:
+            installed = metadata.version(distribution)
+        except metadata.PackageNotFoundError:
+            installed = "not installed"
+        if installed != expected:
+            problems.append(f"{distribution} {expected} (found: {installed})")
+    if problems:
+        raise RuntimeError(
+            "simulators=true needs these packages on the scoring host: "
+            f"{', '.join(problems)}. Run `uv sync --extra simulators` (with the other "
+            "extras you use)."
+        )
+
+
+def _allowed_packages(simulators: bool) -> frozenset[str]:
+    return STRICT_ALLOWED_PACKAGES | (STRICT_SIMULATORS if simulators else {}).keys()
+
+
+def strict_allowlist_description(simulators: bool = False) -> str:
     """The allowlist in prose, shared by the agent prompt and the rejection message."""
-    packages = ", ".join(f"`{name}`" for name in sorted(STRICT_ALLOWED_PACKAGES))
+    allowed = sorted(_allowed_packages(simulators), key=str.lower)
+    packages = ", ".join(f"`{name}`" for name in allowed)
     dynamic = ", ".join(f"`{name}`" for name in sorted(_DYNAMIC_IMPORT_MODULES))
     return (
         f"the Python standard library, {packages}, and sibling files "
@@ -169,7 +214,10 @@ def _cached_outside_root(name: str, root: Path) -> bool:
 
 
 def check_strict_imports(
-    entry: Path, *, reject_cached_siblings: bool = False
+    entry: Path,
+    *,
+    reject_cached_siblings: bool = False,
+    simulators: bool = False,
 ) -> set[str]:
     """Verify every import reachable from *entry* is stdlib, allowed, or a sibling.
 
@@ -177,7 +225,9 @@ def check_strict_imports(
     :class:`StrictImportError` naming each offending import and where it occurs.
     When *reject_cached_siblings* is true, also reject sibling names already bound
     to host modules, because ``sys.modules`` takes precedence over ``sys.path``.
+    With *simulators*, the packages in ``STRICT_SIMULATORS`` are allowed as well.
     """
+    allowed = _allowed_packages(simulators)
     root = entry.resolve().parent
     pending = [entry.resolve()]
     seen: set[Path] = set()
@@ -239,14 +289,14 @@ def check_strict_imports(
                     continue
                 if head in sys.stdlib_module_names:
                     continue
-                if head in STRICT_ALLOWED_PACKAGES:
+                if head in allowed:
                     external.add(head)
                     continue
                 violations.append(f"{where}:{node.lineno}: import {head}")
     if violations:
         raise StrictImportError(
             "Strict blackbox program imports outside its allowlist of "
-            f"{strict_allowlist_description()}:\n  " + "\n  ".join(violations)
+            f"{strict_allowlist_description(simulators)}:\n  " + "\n  ".join(violations)
         )
     logger.info(
         "Strict import check passed for %s: external packages %s",

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
@@ -14,6 +15,7 @@ from gymnasium.spaces import Box
 from omegaconf import DictConfig
 
 from robocode import prompts
+from robocode.approaches import agentic_base
 from robocode.approaches.agentic_approach import AgenticApproach
 from robocode.approaches.agentic_per_instance_approach import (
     AgenticPerInstanceApproach,
@@ -34,6 +36,7 @@ from robocode.utils.env_server import (
 from robocode.utils.env_server_runtime import _dispatch, _HandleRegistry, _StepLimit
 from robocode.utils.json_dict_space import JSONDictSpace
 from robocode.utils.sandbox import SandboxConfig
+from robocode.utils.strict_blackbox import StrictImportError
 
 _OBSTRUCTION2D = "kinder.envs.kinematic2d.obstruction2d:Obstruction2DEnv"
 
@@ -293,6 +296,106 @@ def test_neutral_warns_about_a_short_eval_cutoff(
     """A cutoff under the safety cap would be an unstated runtime budget."""
     AgenticApproach(**_strict_args(eval_timeout=60.0))
     assert "safety cap" in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# Importable simulators (prompt version N_I)
+# ---------------------------------------------------------------------------
+
+
+def test_simulator_prompt_differs_from_neutral_in_two_places() -> None:
+    """N_I swaps the no-libraries sentence and extends the import list; no more."""
+    kwargs: dict[str, Any] = {
+        "python_executable": "py",
+        "object_centric": False,
+        "dict_obs": True,
+        "env_description": "A level.",
+    }
+    plain = prompts.build_neutral_task_prompt(**kwargs)
+    task = prompts.build_neutral_task_prompt(**kwargs, simulators=True)
+    swaps = {
+        "No environment, simulator, robotics, or geometry libraries are installed "
+        "either.": "The physics simulators `pymunk`, `Box2D`, `pybullet`, and `mujoco` "
+        "are installed.",
+        "library, `numpy`, `scipy`, and": "library, `Box2D`, `mujoco`, `numpy`, "
+        "`pybullet`, `pymunk`, `scipy`, and",
+    }
+    expected = plain
+    for old, new in swaps.items():
+        assert plain.count(old) == 1
+        expected = expected.replace(old, new)
+    assert task == expected
+    assert prompts.build_neutral_task_prompt(**kwargs, simulators=False) == plain
+    _assert_no_steering(task)
+
+
+def test_simulator_approach_builds_the_prompt_and_selects_the_image(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One setting reaches the prompt, the sandbox config and the scoring check."""
+    pytest.importorskip("Box2D", reason="needs the `simulators` extra")
+    approach = AgenticApproach(**_strict_args(simulators=True))
+    prompt, system, _ = (
+        approach._build_agentic_prompts()  # pylint: disable=protected-access
+    )
+    assert "and `mujoco` are installed." in prompt
+    assert "libraries are installed" not in prompt
+    assert system == prompts.build_neutral_system_prompt(backend_name="claude")
+
+    source = tmp_path / "approach.py"
+    source.write_text(
+        "import Box2D\nimport mujoco\nimport pybullet\nimport pymunk\n\n\n"
+        "class GeneratedApproach:\n"
+        "    def __init__(self, action_space, observation_space, primitives):\n"
+        "        self.space = pymunk.Space()\n"
+        "    def reset(self, state, info):\n        pass\n"
+        "    def get_action(self, state):\n        return None\n",
+        encoding="utf-8",
+    )
+    approach._load_generated(source)  # pylint: disable=protected-access
+    plain = AgenticApproach(**_strict_args())
+    with pytest.raises(StrictImportError, match="import Box2D"):
+        plain._load_generated(source)  # pylint: disable=protected-access
+
+    seen: list[Any] = []
+
+    def _record(docker_config: Any, *_args: Any, **_kwargs: Any) -> None:
+        seen.append(docker_config)
+
+    monkeypatch.setattr(agentic_base, "run_with_rate_limit_retry", _record)
+    monkeypatch.setattr(agentic_base, "write_env_spaces", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        agentic_base, "env_server_running", lambda *_a, **_k: nullcontext((1, "t"))
+    )
+    approach._run_sandbox(  # pylint: disable=protected-access
+        sandbox_dir=tmp_path,
+        prompt=prompt,
+        system_prompt=system,
+        max_budget_usd=1.0,
+        init_files={},
+    )
+    assert seen[0].simulators is True
+
+
+@pytest.mark.parametrize(
+    "overrides,message",
+    [
+        (
+            {"simulators": True, "prompt_style": "legacy"},
+            "prompt_style=neutral only",
+        ),
+        (
+            {"simulators": True, "container_backend": "apptainer"},
+            "container_backend=docker",
+        ),
+    ],
+)
+def test_simulators_reject_unsupported_setups(
+    overrides: dict[str, Any], message: str
+) -> None:
+    """The legacy prompt and Apptainer fail before a run starts."""
+    with pytest.raises(ValueError, match=message):
+        AgenticApproach(**_strict_args(**overrides))
 
 
 # ---------------------------------------------------------------------------

@@ -54,6 +54,7 @@ stays the same.
 | v2 | `environment=virtual_tools_generalize` | adds, after the levels description: "Note that the levels available during development are just examples. You should write a policy that generalizes to held-out levels." |
 | v3 | `environment=virtual_tools_generalize approach.search_advice_prompt=false` | as v2, but the 60-second sentence no longer ends with "so it must select actions efficiently rather than rely on exhaustive search or slow planners" (the time limit is still stated) |
 | neutral | `environment=virtual_tools approach.prompt_style=neutral eval_timeout=600` | the fact-only prompt ([blackbox.md](blackbox.md#neutral-prompt-prompt_styleneutral)): no time limit, budget, strategy advice or Codex continuations; its goal already says the policy must work on unseen instances, so the v2 note is not added. The game description is unchanged. Not one change from v3, so compare it with v3 as a package |
+| N_I | neutral plus `approach.simulators=true` | N with "No ... simulator ... libraries are installed either." replaced by "The physics simulators `pymunk`, `Box2D`, `pybullet`, and `mujoco` are installed.", and those four in the import list ([blackbox.md](blackbox.md#letting-the-program-import-a-simulator-n_i)) |
 
 A neutral sweep over the five seeds of v1–v3 (runs one after another; each lands in
 `multirun/vtg-neutral/replicate_<seed>`):

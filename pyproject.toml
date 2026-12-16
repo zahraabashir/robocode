@@ -58,6 +58,14 @@ tracker = [
 virtualtools = [
     "PyExecJS>=1.5.1",
 ]
+# Physics simulators that programs written under approach.simulators=true may import.
+# Pinned to the sandbox image's versions (STRICT_SIMULATORS in utils/strict_blackbox.py).
+simulators = [
+    "pymunk==7.1.0",
+    "Box2D==2.3.10",
+    "pybullet-arm64==3.2.8",
+    "mujoco==3.3.7",
+]
 develop = [
     "black",
     "docformatter",

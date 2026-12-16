@@ -7,7 +7,8 @@
 #   ENV       env config name (required), e.g. clutteredretrieval2d_generalized
 #   P         runs at the same time (default 4)
 #   MODE      all (default), develop, or evaluate; evaluate needs no Docker
-#   VERSIONS  prompt versions (default "N N_L N_S N_LS")
+#   VERSIONS  prompt versions (default "N N_L N_S N_LS"; also N_I, which
+#             installs physics simulators the program may import; see docs/blackbox.md)
 #   SEEDS     replicate seeds (default "42 24 222 424 444")
 #   OUT       output folder (default multirun/pareto-r1-$ENV)
 #   PYTHON    host interpreter (default .venv/bin/python)
@@ -51,6 +52,7 @@ run_one() {
         N_L) extra="approach.neutral_time_limit_s=60" ;;
         N_S) extra="approach.neutral_speed_prompt=true" ;;
         N_LS) extra="approach.neutral_time_limit_s=60 approach.neutral_speed_prompt=true" ;;
+        N_I) extra="approach.simulators=true" ;;
         *) echo "unknown version $name" >&2; return 1 ;;
     esac
     dir=$OUT/$name/replicate_$seed

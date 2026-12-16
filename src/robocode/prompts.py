@@ -35,7 +35,10 @@ from robocode.mcp import (
     mcp_tool_name_opencode,
 )
 from robocode.utils.backends import CLAUDE_PROMPT_SUFFIX, OPENCODE_PROMPT_SUFFIX
-from robocode.utils.strict_blackbox import strict_allowlist_description
+from robocode.utils.strict_blackbox import (
+    STRICT_SIMULATORS,
+    strict_allowlist_description,
+)
 
 # ---------------------------------------------------------------------------
 # System prompt fragments (shared by AgenticApproach and AgenticCDLApproach)
@@ -202,12 +205,19 @@ _STRICT_BB_NOTE = (
     " No environment, simulator, robotics, or geometry libraries are installed "
     "either."
 )
-_STRICT_BB_IMPORT_RULE = (
-    "\n\n`approach.py` may import only "
-    f"{strict_allowlist_description()}. The frozen program is scored on the host, "
-    "and every import reachable from `approach.py` is checked against that list "
-    "first; any other import fails the run before scoring starts."
-)
+
+
+def _strict_bb_import_rule(simulators: bool = False) -> str:
+    """The import allowlist, with the simulator packages if the run has them."""
+    return (
+        "\n\n`approach.py` may import only "
+        f"{strict_allowlist_description(simulators)}. The frozen program is scored on "
+        "the host, and every import reachable from `approach.py` is checked against "
+        "that list first; any other import fails the run before scoring starts."
+    )
+
+
+_STRICT_BB_IMPORT_RULE = _strict_bb_import_rule()
 
 # Obs-model-specific slots: a fixed-length vector (default) or a variable-count
 # ObjectCentricState. The vector conversion helper is host-backed and withheld under
@@ -1228,11 +1238,22 @@ _NEUTRAL_OPENER = (
 
 # The legacy strict note minus its leading space; the import rule minus its leading
 # blank line. Both are kept verbatim: they are the experiment's isolation controls.
-_NEUTRAL_SOURCE_NOTE = (
+_NEUTRAL_NO_SOURCE = (
     "The environment's source code is not available anywhere on this machine."
-    + _STRICT_BB_NOTE
-    + " A live environment server is running. Interact with it through "
+)
+_NEUTRAL_LIVE_SERVER = (
+    " A live environment server is running. Interact with it through "
     "`env_client.py` in your working directory:"
+)
+_NEUTRAL_SOURCE_NOTE = _NEUTRAL_NO_SOURCE + _STRICT_BB_NOTE + _NEUTRAL_LIVE_SERVER
+# Prompt version N_I: in place of the no-libraries sentence, which simulators there are.
+_NEUTRAL_SIMULATORS_NOTE = (
+    " The physics simulators "
+    + ", ".join(f"`{name}`" for name in list(STRICT_SIMULATORS)[:-1])
+    + f", and `{list(STRICT_SIMULATORS)[-1]}` are installed."
+)
+_NEUTRAL_SOURCE_NOTE_SIMULATORS = (
+    _NEUTRAL_NO_SOURCE + _NEUTRAL_SIMULATORS_NOTE + _NEUTRAL_LIVE_SERVER
 )
 
 _NEUTRAL_CLIENT_BLOCK = """\
@@ -1375,6 +1396,7 @@ def build_neutral_task_prompt(
     mcp_tools: tuple[str, ...] = (),
     backend_name: str = "claude",
     dict_obs: bool = False,
+    simulators: bool = False,
 ) -> str:
     """The neutral strict-blackbox task prompt.
 
@@ -1382,7 +1404,9 @@ def build_neutral_task_prompt(
     allowlist, the reset/step-only surface) and the interface; drops every instruction
     about solution quality, testing, efficiency, or the object count. ``dict_obs`` (a
     ``JSONDictSpace``, e.g. Virtual Tools) describes plain-dict observations and takes
-    precedence over ``object_centric``.
+    precedence over ``object_centric``. ``simulators`` (prompt version N_I)
+    replaces the no-libraries sentence with one naming the installed simulators and
+    adds them to the allowlist; nothing suggests using them.
     """
     if dict_obs:
         spaces, observations = _SPACES_JSON_DICT, _NEUTRAL_OBS_JSON_DICT
@@ -1397,13 +1421,13 @@ def build_neutral_task_prompt(
         )
         parts += ["The environment is described below.", description.strip()]
     parts += [
-        _NEUTRAL_SOURCE_NOTE,
+        _NEUTRAL_SOURCE_NOTE_SIMULATORS if simulators else _NEUTRAL_SOURCE_NOTE,
         _NEUTRAL_CLIENT_BLOCK,
         spaces,
         _STRICT_BB_HELPERS,
         observations,
         _NEUTRAL_INDEPENDENT_ENVS,
-        _STRICT_BB_IMPORT_RULE.strip(),
+        _strict_bb_import_rule(simulators).strip(),
         _NEUTRAL_NO_ENV_CLIENT,
         _NEUTRAL_INTERFACE_LEAD,
         _AGENTIC_CLASS_CODE,
