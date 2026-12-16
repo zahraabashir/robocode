@@ -468,7 +468,7 @@ def w12_progress(run: WRun) -> Verdict:
     return ok()
 
 
-# ---------------------------------------------------------------- Layer 2
+# ------------------------- Appendix A (optional): A1 variant, A2 plan quality
 
 
 def _selection_steps(run: WRun) -> list[tuple[int, WState, Entry]]:
@@ -711,3 +711,12 @@ CHECKS: dict[str, Callable[[WRun], Verdict]] = {
 MUST_HAVE = frozenset(
     {"L0.1", "L0.2", "W1", "W2", "W3", "W4", "W5", "W7", "W8", "W9", "W10"}
 )
+
+VARIANT = frozenset({"BFS1", "BFS2", "DFS1", "UCS1", "AS1", "GBF1"})
+"""Catalogue Appendix A1: which ordering rule the search follows."""
+
+PLAN_QUALITY = frozenset({"BFS3", "UCS2", "UCS3", "AS0a", "AS0b", "AS2", "AS3", "AS4"})
+"""Catalogue Appendix A2: optimality and the steps of its argument."""
+
+OPTIONAL = VARIANT | PLAN_QUALITY
+"""Not in the default run (decided 16 Dec 2026): run on request, never scored."""

@@ -1,6 +1,6 @@
 # Property catalogue for search in agent-written policies (draft)
 
-Status: **draft, 15 Dec 2026.** Nothing here is implemented yet. Decided on 15 Dec: which strength to report, the must-have criterion, and how AS0 checks the heuristic. The open questions at the end are still unresolved.
+Status: **draft, 16 Dec 2026.** Validated on recorded runs (step 2; see "How the catalogue is validated"). Decided on 15 Dec: which strength to report, the must-have criterion, and how AS0 checks the heuristic. Decided on 16 Dec: one-step look-ahead counts as search (family O); the catalogue has two layers, and which variant a search is and whether its plan is the cheapest are optional checks (Appendix A); the default run is defined below. The open questions at the end are still unresolved.
 
 ## Purpose
 
@@ -8,6 +8,8 @@ The catalogue lists the properties a search inside an agent-written policy shoul
 
 - **coverage**: how much of the policy's searching we could map to a family below;
 - **satisfaction**: how many of that family's properties hold, reported separately for must-have and nice-to-have properties.
+
+The optional checks in Appendix A (which variant; plan quality) are not part of the default run and count toward neither number.
 
 ## Scope
 
@@ -49,9 +51,28 @@ Each property can be checked at one of three strengths. The catalogue says what 
 **Decision (criterion):**
 
 - **must-have**: the property is needed to justify the claim "this code is a search that builds a valid plan from the start in the policy's own model" (for one-step choice, the plan is the chosen next state);
-- **nice-to-have**: the property identifies *which* search (the variant), or gives optimality or completeness guarantees.
+- **nice-to-have**: the property adds a guarantee or detail beyond a valid plan (completeness, consistent cost bookkeeping, progress, how a tree steps and picks parents).
 
 A policy that fails a must-have property is reported as "search-like, with violations", never as "not a search". The one exception is L0.2: a decision that compares no predicted states does not look ahead, so it is not a search.
+
+**Decision (16 Dec 2026): variant and plan quality are optional.** Which variant a search is (its ordering rule: BFS, DFS, Dijkstra, A\*, greedy) and whether its plan is the cheapest (optimality, with the steps of that argument) are in Appendix A. They run only on request and count toward neither number. Reasons:
+
+- the variant describes the planner but changes neither whether it plans nor how much;
+- planning does not require an optimal plan: a search that returns a legal but costlier path plans just as much;
+- plan quality is already measured by held-out reward, in the real environment, whereas optimality holds only in the policy's own model (A3);
+- optimality is the hardest kind of property to verify, since it is a claim about every possible path.
+
+## Default run
+
+When the tool checks a policy, it does the following by default:
+
+1. **Locate** each search in the policy.
+2. **Map** it to a family's vocabulary. The family is the search's *type*: O (one-step choice), W (worklist search) or T (sampling tree). Code that fits no family is reported as uncovered. The mapping comes first because L0.2 is checked in the family's words.
+3. **Layer 0: is it planning?** Check L0.1 and L0.2, and test L0.3 empirically (A1). If L0.2 fails, the code is not a search, and the run stops here.
+4. **Layer 1: is it a valid search of its type?** Check all of the family's properties, must-have and nice-to-have, and the post-processing properties (S) if the policy shortcuts or smooths its path. A failed must-have gives "planning, with violations": an invalid plan, or a wrong mapping (A2). A failed nice-to-have is only reported.
+5. **Measure** depth and effort for scoring.
+
+**Optional, on request:** Appendix A (A1 which variant, A2 plan quality). Validating the catalogue itself (step 2) always runs every property, optional ones included.
 
 ---
 
@@ -150,31 +171,6 @@ Adapted from the six invariants shared by DFS, BFS, Dijkstra and A\* in the Lean
 | W11 | E | **Completeness.** If `result = None` because `F` emptied, then no goal is reachable from `S` under `Succ`. Follows from W7 + W10. | nice | Why3 BFS, Isabelle BFS, Lean |
 | W12 | St | **Progress.** Each step expands a node, discards a stale entry, or exits. No node is expanded twice unless its cost improved. Costs equal within ε count as equal (A4), so a second expansion caused by float noise is not a violation. | nice | Dijkstra variant (`|V \ X|`) |
 
-## Layer 2, family W: variants (ordering rule)
-
-A policy is tested against every variant, and the variants it satisfies identify it. Failing all of them still leaves a valid Layer 1 search ("worklist search, unknown ordering").
-
-| ID | Variant | Kind | Property | Source |
-| --- | --- | --- | --- | --- |
-| BFS1 | BFS | St | The expanded node is the oldest live entry (FIFO). | — |
-| BFS2 | BFS | I | The depths of the frontier's nodes are non-decreasing in queue order and take at most two consecutive values `d, d+1`. | Why3/Isabelle BFS layering |
-| BFS3 | BFS | E | With unit costs, the returned path has the fewest moves. | Why3/Isabelle BFS |
-| DFS1 | DFS | St | The expanded node is the newest live entry (LIFO). | — |
-| UCS1 | Dijkstra | St | The expanded entry has the minimum `g` among live entries. | Why3 Dijkstra (extract-min) |
-| UCS2 | Dijkstra | I | Every expanded node has exact cost: `g(v) = δ(S, v)` (assumes `c ≥ 0`). | Isabelle `Dijkstra_Invar`, Why3 |
-| UCS3 | Dijkstra | E | The returned path has minimum cost among paths to any goal. | Why3, Isabelle, Coq/VST |
-| AS0 | A\* | pre | **Heuristic quality, checked in two stages.** (a) **Consistency**: `h(v) ≤ c(v, w) + h(w)` on every legal move, and `h = 0` on goals. It is checked edge by edge, so it is cheap at any strength, and it implies admissibility. (b) Only if (a) fails: **admissibility**, `h(v) ≤` the cheapest cost from `v` to any goal. This needs true distances, so it is checked at strength 1 or 2 only, on small grids. Outcomes: consistent; inconsistent but admissible (optimal, may re-expand); not admissible (may return a costlier path). | Lean A\*, Why3 A\* thesis |
-| AS1 | A\* | St | The expanded entry has the minimum `f = g + h` among live entries. | Lean A\* (fringe sorted by f) |
-| AS2 | A\* | St | If `h` is consistent, the `f` values of successive expansions never decrease. | standard |
-| AS3 | A\* | I | If `h` is consistent, every expanded node has exact cost. | Why3 A\* thesis |
-| AS4 | A\* | E | The returned path has minimum cost. Same test as UCS3; when it fails, AS0 tells whether the heuristic (inadmissible) or the loop is to blame. | Lean `astar_is_optimal` |
-| GBF1 | Greedy | St | The expanded entry has the minimum `h` among live entries. | — |
-
-Notes:
-
-- **AS0 is a property of the policy's heuristic, not its loop.** Real policies use Euclidean distance in world coordinates on 8-connected grids, which is admissible only if the scale matches the step costs. That is worth checking separately, since agents sometimes inflate it on purpose (weighted A\*, ω > 1). A violation then means "A\* without the optimality guarantee", not a bug.
-- **Optimality properties (UCS3, AS4) fail in otherwise working code when the goal is tested at generation** (when it is pushed, not when it is popped), a common speed shortcut. Example: edges S→G cost 10, S→A cost 1, A→G cost 1. Expanding S pushes G, the test fires, and the search returns S→G (cost 10) instead of S→A→G (cost 2). BFS3 is unaffected under unit costs. Policies that return their best path so far when the budget runs out also fail them. They are nice-to-have for that reason.
-
 ## Layer 1, family T: sampling trees
 
 **No formal precedent was found**, so these properties are our own. They are derived from the standard algorithm and from what the analyzer's RRT reader predicts.
@@ -217,18 +213,18 @@ Each property must hold on correct reference programs and fail on at least one d
 
 | Reference program | Mutant | Should fail |
 | --- | --- | --- |
-| BFS (tiny BFS, extended to larger grids) | LIFO instead of FIFO | BFS1, BFS2, BFS3; passes DFS1 |
+| BFS (tiny BFS, extended to larger grids) | LIFO instead of FIFO | BFS1, BFS2, BFS3 (all App. A); passes DFS1 |
 | | wrong goal | W9 |
 | | wrong return | W9 |
 | | no visited check | W12, L0.1 on cyclic grids |
 | | parent set to the wrong node | W4 or W5 |
-| A\* (multi-start, goal set, stale skip) | no stale skip | W12; AS1 may still hold |
-| | inflated `h` (ω = 2) | AS0 admissibility, AS4 |
-| | city-block `h` with diagonal moves | AS0 admissibility |
-| | priority `h` only | AS1; passes GBF1 |
+| A\* (multi-start, goal set, stale skip) | no stale skip | W12; AS1 (App. A) may still hold |
+| | inflated `h` (ω = 2) | AS0 admissibility, AS4 (App. A) |
+| | city-block `h` with diagonal moves | AS0 admissibility (App. A) |
+| | priority `h` only | AS1 (App. A); passes GBF1 |
 | | diagonal through a blocked corner | W4 |
 | | returns `None` when the frontier still has entries | W10 |
-| Dijkstra | goal tested when generated | UCS3 |
+| Dijkstra | goal tested when generated | UCS3 (App. A) |
 | RRT / RRT-Connect | no collision check on the edge | T4 |
 | | step longer than η | T6 |
 | | path assembled from the wrong tree | T9 |
@@ -239,16 +235,20 @@ Each property must hold on correct reference programs and fail on at least one d
 
 A catalogue is accepted when every reference passes, every mutant fails its listed properties, and no property fails on a correct reference.
 
-**Status (16 Dec 2026).** Implemented in `src/robocode/property_verification/` and run with `python -m robocode.property_verification.validate` (60 random grids, 25 random 2-D maps; strength 1). Every mutant fails the properties listed above, and each reference satisfies its own variant's properties. The first run found three wordings that were wrong, all now corrected: W1 (several starts), AS4 (was conditional on admissibility, so it could not fail for weighted A\*) and W12 (float noise). Some mutants are caught on only a few inputs (goal tested at generation: 3 of 58 grids; missing edge check: 5 of 25 maps), which is the limit of checking on recorded runs and an argument for bounded checking (strength 2). Family O and the new L0.2 were added and validated the same day: the one-step look-ahead passes every O property, both O mutants are caught, and the three non-search controls fail L0.2 on all 56 grids where the start has a choice.
+Since the 16 Dec decisions, the five mutants caught only by Appendix A properties count as valid searches, not as bugs: two of a different variant (LIFO is a DFS, priority `h` only is a greedy search) and three with lower plan quality (inflated `h`, city-block `h`, goal tested when generated). They are kept because they show that the optional checks work.
+
+**Status (16 Dec 2026).** Implemented in `src/robocode/property_verification/` and run with `python -m robocode.property_verification.validate` (60 random grids, 25 random 2-D maps; strength 1). Every mutant fails the properties listed above, and each reference satisfies its own variant's properties. The first run found three wordings that were wrong, all now corrected: W1 (several starts), AS4 (was conditional on admissibility, so it could not fail for weighted A\*) and W12 (float noise). Some mutants are caught on only a few inputs (goal tested at generation: 3 of 58 grids; missing edge check: 5 of 25 maps), which is the limit of checking on recorded runs and an argument for bounded checking (strength 2). Redrawing the inputs with 20 other seeds, the goal-at-generation mutant went undetected in 6 of 20 suites of 60 grids, and the A\* without a stale skip (W12) in 8 of 20; with suites of 6 maps instead of 25, the missing edge check went undetected in 1 of 10. Family O and the new L0.2 were added and validated the same day: the one-step look-ahead passes every O property, both O mutants are caught, and the three non-search controls fail L0.2 on all 56 grids where the start has a choice.
 
 ## Open questions
 
-Resolved on 15 Dec: the must-have criterion, AS0 (consistency first, admissibility only as a fallback), and reporting the strongest strength.
+Resolved on 15 Dec: the must-have criterion, AS0 (consistency first, admissibility only as a fallback), and reporting the strongest strength. Resolved on 16 Dec: one-step look-ahead counts as search; variant and plan quality are optional (Appendix A); the default run.
 
 1. **Ghost state.** `X` and `live` often have no variable in the policy. Checking at strength 2 or 3 needs ghost variables added to a copy of the code. Is that acceptable for the tools chosen in Route B?
 2. **Goal tests by geometry** (e.g. `norm(q - goal) < .085 and edge(q, end)`) make `Goal` a predicate over floats. This needs A4's abstraction before bounded checking.
 3. **Several searches per policy** (e.g. one per sub-task, or a grid search with an RRT fallback): properties attach per located search, under the condition that it runs. Coverage counts them separately.
 4. **Weighting the progress bar.** Report the must-have and nice-to-have counts separately (suggested), or as one weighted score?
+5. **L0.2 for uncovered code.** L0.2 is checked in a family's words. For code that fits no family, someone (a human or an LLM) must point at the predicted states and at the comparison directly, and no family check backs that mapping up.
+6. **Limited-horizon search.** A policy that looks d > 1 steps ahead and takes the first move towards the best state found (real-time or receding-horizon search, beam search) fits neither family. It has a frontier like W but returns a partial plan that reaches no goal, so W9 fails; O covers depth 1 only. If such code appears, either generalise O to depth d (today's O is d = 1), or give W a second exit: "horizon reached: return the first move towards the best frontier node". None of the CR2D searches needs this. The VTG policies that build their own simulator may be O-like (simulate each candidate action, keep the best); not yet checked.
 
 ## References
 
@@ -261,3 +261,41 @@ Collected by a literature search on 15 Dec 2026. Items marked † were seen only
 - Why3 A\*: TU Delft BSc thesis, 2025. https://repository.tudelft.nl/record/uuid:bf6a52ff-d2d6-48fd-b34a-1a1b5c466614
 - LeanPlan, arXiv 2610.08246 (2026)†.
 - Kleinbort et al. *Probabilistic completeness of RRT for geometric and kinodynamic planning.* https://arxiv.org/abs/1809.07051
+
+---
+
+## Appendix A: optional checks (variant and plan quality)
+
+These checks are not part of the default run. They run on request and count toward neither coverage nor satisfaction (decided 16 Dec 2026; reasons under "Must-have versus nice-to-have"). They describe a search further: which ordering rule it follows, and whether its plan is the cheapest. Examples: "worklist search, behaves as A\*"; "A\* with an inflated heuristic, trading optimality for speed". They can also help explain reward differences in the speed–reward study. All of them concern family W; families O and T have no optional checks yet.
+
+### A1. Which variant (ordering rule)
+
+A search is tested against every variant, and the variants it satisfies identify it. Failing all of them still leaves a valid Layer 1 search ("worklist search, unknown ordering").
+
+| ID | Variant | Kind | Property | Source |
+| --- | --- | --- | --- | --- |
+| BFS1 | BFS | St | The expanded node is the oldest live entry (FIFO). | — |
+| BFS2 | BFS | I | The depths of the frontier's nodes are non-decreasing in queue order and take at most two consecutive values `d, d+1`. | Why3/Isabelle BFS layering |
+| DFS1 | DFS | St | The expanded node is the newest live entry (LIFO). | — |
+| UCS1 | Dijkstra | St | The expanded entry has the minimum `g` among live entries. | Why3 Dijkstra (extract-min) |
+| AS1 | A\* | St | The expanded entry has the minimum `f = g + h` among live entries. | Lean A\* (fringe sorted by f) |
+| GBF1 | Greedy | St | The expanded entry has the minimum `h` among live entries. | — |
+
+### A2. Plan quality
+
+These properties say that the returned plan is the cheapest one, together with the steps of that argument (exact costs at expansion, a well-behaved heuristic). Each belongs to a variant from A1.
+
+| ID | Variant | Kind | Property | Source |
+| --- | --- | --- | --- | --- |
+| BFS3 | BFS | E | With unit costs, the returned path has the fewest moves. | Why3/Isabelle BFS |
+| UCS2 | Dijkstra | I | Every expanded node has exact cost: `g(v) = δ(S, v)` (assumes `c ≥ 0`). | Isabelle `Dijkstra_Invar`, Why3 |
+| UCS3 | Dijkstra | E | The returned path has minimum cost among paths to any goal. | Why3, Isabelle, Coq/VST |
+| AS0 | A\* | pre | **Heuristic quality, checked in two stages.** (a) **Consistency**: `h(v) ≤ c(v, w) + h(w)` on every legal move, and `h = 0` on goals. It is checked edge by edge, so it is cheap at any strength, and it implies admissibility. (b) Only if (a) fails: **admissibility**, `h(v) ≤` the cheapest cost from `v` to any goal. This needs true distances, so it is checked at strength 1 or 2 only, on small grids. Outcomes: consistent; inconsistent but admissible (optimal, may re-expand); not admissible (may return a costlier path). | Lean A\*, Why3 A\* thesis |
+| AS2 | A\* | St | If `h` is consistent, the `f` values of successive expansions never decrease. | standard |
+| AS3 | A\* | I | If `h` is consistent, every expanded node has exact cost. | Why3 A\* thesis |
+| AS4 | A\* | E | The returned path has minimum cost. Same test as UCS3; when it fails, AS0 tells whether the heuristic (inadmissible) or the loop is to blame. | Lean `astar_is_optimal` |
+
+Notes:
+
+- **AS0 is a property of the policy's heuristic, not its loop.** Real policies use Euclidean distance in world coordinates on 8-connected grids, which is admissible only if the scale matches the step costs. Agents sometimes inflate it on purpose (weighted A\*, ω > 1). A violation then means "A\* without the optimality guarantee", not a bug.
+- **Optimality (UCS3, AS4) fails in otherwise working code when the goal is tested at generation** (when it is pushed, not when it is popped), a common speed shortcut. Example: edges S→G cost 10, S→A cost 1, A→G cost 1. Expanding S pushes G, the test fires, and the search returns S→G (cost 10) instead of S→A→G (cost 2). BFS3 is unaffected under unit costs. Policies that return their best path so far when the budget runs out also fail them. Such code still plans; it trades plan quality for speed, which is one more reason these properties are not scored.

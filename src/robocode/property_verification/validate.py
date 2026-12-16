@@ -369,9 +369,15 @@ def compare(program: Program, tallies: dict[str, Tally]) -> list[str]:
             )
         nice = failed - must - program.expect_pass
         for pid in sorted(nice):
+            kind = (
+                "optional: plan quality"
+                if pid in worklist.PLAN_QUALITY
+                else (
+                    "optional: variant" if pid in worklist.VARIANT else "nice-to-have"
+                )
+            )
             notes.append(
-                f"reference fails {pid} (variant/nice-to-have): "
-                f"{tallies[pid].first_failure}"
+                f"reference fails {pid} ({kind}): {tallies[pid].first_failure}"
             )
     return notes
 
@@ -409,6 +415,9 @@ def main(argv: list[str] | None = None) -> None:
         findings[program.name] = compare(program, results[program.name])
         print(f"{program.name}: {len(findings[program.name])} finding(s)", flush=True)
     w_ids = list(worklist.CHECKS)
+    w_default = [pid for pid in w_ids if pid not in worklist.OPTIONAL]
+    w_variant = [pid for pid in w_ids if pid in worklist.VARIANT]
+    w_quality = [pid for pid in w_ids if pid in worklist.PLAN_QUALITY]
     t_ids = list(tree.CHECKS)
     lines = [
         "# Catalogue validation on recorded runs (strength 1)",
@@ -419,13 +428,20 @@ def main(argv: list[str] | None = None) -> None:
         "Cells: ✓ held on every input where it applied; "
         "✗ k/n failed on k of the n inputs where it applied; – never applied.",
         "",
+        "Default run: Layers 0 and 1. Appendix A checks are optional; the "
+        "validation runs them too.",
+        "",
         "## Worklist search: Layers 0-1",
         "",
-        _matrix(WORKLIST_PROGRAMS, results, w_ids[:14]),
+        _matrix(WORKLIST_PROGRAMS, results, w_default),
         "",
-        "## Worklist search: Layer 2",
+        "## Worklist search: Appendix A1, variant (optional)",
         "",
-        _matrix(WORKLIST_PROGRAMS, results, w_ids[14:]),
+        _matrix(WORKLIST_PROGRAMS, results, w_variant),
+        "",
+        "## Worklist search: Appendix A2, plan quality (optional)",
+        "",
+        _matrix(WORKLIST_PROGRAMS, results, w_quality),
         "",
         "## Sampling trees",
         "",
