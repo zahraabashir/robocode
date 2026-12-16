@@ -251,7 +251,9 @@ def l0_lookahead(run: WRun) -> Verdict:
     Either a non-root node was selected from the frontier (compared by the frontier's
     order and goal-tested), or the search returned a path to a non-root goal it found
     while generating successors. A search that only generated the roots' neighbours
-    (a stuck search) compared nothing. Not applicable when no root has a legal move.
+    (a stuck search) compared nothing. Not applicable when no root has a legal move,
+    or when a root is already a goal and the search stopped without looking further
+    (nothing to decide). A search that looks further anyway still passes.
     """
     roots = run.problem.start_cells
     if not any(run.problem.neighbors(root) for root in roots):
@@ -261,6 +263,8 @@ def l0_lookahead(run: WRun) -> Verdict:
     result = run.trace.result if run.trace.returned else None
     if result and tuple(result[-1]) not in roots:
         return ok()
+    if any(run.problem.is_goal(root) for root in roots):
+        return NA
     return fail("no predicted state besides the roots was evaluated")
 
 

@@ -116,8 +116,10 @@ def o3_best_chosen(run: ORun) -> Verdict:
 
 
 def l0_lookahead(run: ORun) -> Verdict:
-    """L0.2: the decision depends on comparing predicted states (O1 and O3)."""
-    if _no_choice(run):
+    """L0.2: the decision depends on comparing predicted states (O1 and O3). Not
+    applicable with fewer than two legal moves, or when the current state is already
+    a goal (nothing to decide)."""
+    if _no_choice(run) or run.problem.is_goal(run.current):
         return NA
     for check in (o1_compares, o3_best_chosen):
         verdict = check(run)

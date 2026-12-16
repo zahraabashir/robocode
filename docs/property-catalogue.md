@@ -123,7 +123,10 @@ When the tool checks a policy, it does the following by default:
 - **W:** a node besides the roots was selected from the frontier (compared by the frontier's order and goal-tested), or a path to a non-root goal was returned. A search that only generated the roots' neighbours and stopped (a stuck search) compared nothing and fails.
 - **T:** a node besides the roots was added (each new node is goal-tested against the goal region).
 
-L0.2 is not applicable when the current state has fewer than two legal moves, since there is no choice to make.
+L0.2 is not applicable when there is nothing to decide:
+
+- the current state has fewer than two legal moves, so there is no choice to make;
+- the start is already a goal, so the search can stop without looking ahead (e.g. BFS takes the start from the queue, sees it is a goal and returns it). A search that looks further anyway still passes. Added on 16 Dec after exhaustive checking of all grids up to 3×3 found it: the correct BFS failed L0.2 on all 4,500 such grids, a case the random grids of step 2 never produced.
 
 **Depth and effort are scored, not checked.** L0.2 says whether a decision looks ahead. How far it looks (depth: 1 for one-step choice, the parent-chain length for W and T) and how much it compares (predicted states compared) are measurements for the scoring step. One-step look-ahead therefore counts as search with a low score. This differs from the old analyzer, whose effort M = expanded nodes − 1 gives one-step look-ahead zero.
 

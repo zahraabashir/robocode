@@ -151,9 +151,12 @@ def l0_termination(run: TRun) -> Verdict:
 
 
 def l0_lookahead(run: TRun) -> Verdict:
-    """L0.2: some node besides the roots is reached."""
+    """L0.2: some node besides the roots is reached. Not applicable when the start
+    is already in the goal region and no node was added (nothing to decide)."""
     if run.states and any(len(nodes) > 1 for nodes, _ in run.states[-1].trees):
         return ok()
+    if dist(run.problem.start, run.problem.goal) <= run.problem.goal_radius:
+        return NA
     return fail("no node besides the roots was added")
 
 
