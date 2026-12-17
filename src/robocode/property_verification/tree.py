@@ -151,13 +151,42 @@ def l0_termination(run: TRun) -> Verdict:
 
 
 def l0_lookahead(run: TRun) -> Verdict:
-    """L0.2: some node besides the roots is reached. Not applicable when the start
-    is already in the goal region and no node was added (nothing to decide)."""
+    """L0.2: some node besides the roots is reached.
+
+    Not applicable when there was nothing to decide: the start is already in the
+    goal region, or every step the loop tried from the roots was blocked (a boxed-in
+    start, or every sample so far led into an obstacle). A tried step is the steer
+    from the active tree's nearest root towards that iteration's target, judged by
+    the policy's own checks (A3). A clear step that was thrown away fails, and so
+    does a loop that tried no step at all.
+    """
     if run.states and any(len(nodes) > 1 for nodes, _ in run.states[-1].trees):
         return ok()
-    if dist(run.problem.start, run.problem.goal) <= run.problem.goal_radius:
+    problem = run.problem
+    if dist(problem.start, problem.goal) <= problem.goal_radius:
         return NA
-    return fail("no node besides the roots was added")
+    tried = 0
+    for step, (before, after) in enumerate(run.steps(), start=1):
+        it_before = before.values.get(run.mapping.iteration)
+        if it_before is not None and it_before == after.values.get(
+            run.mapping.iteration
+        ):
+            continue  # no iteration between these checkpoints
+        target = after.values.get(run.mapping.target)
+        if target is None:
+            return fail(f"step {step}: no target recorded")
+        active = before.values.get(run.mapping.active, 0) if run.mapping.active else 0
+        roots = before.trees[active][0]
+        if not roots:
+            return fail(f"step {step}: tree {active} is empty")
+        root = roots[nearest(roots, tuple(target))]
+        new = steer(root, tuple(target), problem.eta)
+        if problem.free(new) and problem.edge_free(root, new):
+            return fail(f"step {step}: the step to {new} was clear but not added")
+        tried += 1
+    if not tried:
+        return fail("no node besides the roots was added, and no step was tried")
+    return NA
 
 
 # ---------------------------------------------------------------- Layer 1

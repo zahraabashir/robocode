@@ -1,6 +1,6 @@
 # Property catalogue for search in agent-written policies (draft)
 
-Status: **draft, 16 Dec 2026.** Validated on recorded runs (step 2; see "How the catalogue is validated"). Decided on 15 Dec: which strength to report, the must-have criterion, and how AS0 checks the heuristic. Decided on 16 Dec: one-step look-ahead counts as search (family O); the catalogue has two layers, and which variant a search is and whether its plan is the cheapest are optional checks (Appendix A); the default run is defined below. The open questions at the end are still unresolved.
+Status: **draft, 17 Dec 2026.** Validated on recorded runs (step 2; see "How the catalogue is validated"). Decided on 15 Dec: which strength to report, the must-have criterion, and how AS0 checks the heuristic. Decided on 16 Dec: one-step look-ahead counts as search (family O); the catalogue has two layers, and which variant a search is and whether its plan is the cheapest are optional checks (Appendix A); the default run is defined below. Decided on 17 Dec: a sampling tree whose every tried step was blocked is not applicable for L0.2; how a property's verdicts on single runs combine into the code's verdict; a decision without a plan counts as not planned. The open questions at the end are still unresolved.
 
 ## Purpose
 
@@ -68,9 +68,9 @@ When the tool checks a policy, it does the following by default:
 
 1. **Locate** each search in the policy.
 2. **Map** it to a family's vocabulary. The family is the search's *type*: O (one-step choice), W (worklist search) or T (sampling tree). Code that fits no family is reported as uncovered. The mapping comes first because L0.2 is checked in the family's words.
-3. **Layer 0: is it planning?** Check L0.1 and L0.2, and test L0.3 empirically (A1). If L0.2 fails, the code is not a search, and the run stops here.
+3. **Layer 0: is it planning?** Check L0.1 and L0.2 on every recorded run, and test L0.3 empirically (A1). The code passes L0.2 when it passes on at least one recorded run and fails on none; runs where L0.2 is not applicable are left out. If it passes on none, there is no evidence of planning; if it fails on any, the code is not a search. Either way the check stops here.
 4. **Layer 1: is it a valid search of its type?** Check all of the family's properties, must-have and nice-to-have, and the post-processing properties (S) if the policy shortcuts or smooths its path. A failed must-have gives "planning, with violations": an invalid plan, or a wrong mapping (A2). A failed nice-to-have is only reported.
-5. **Measure** depth and effort for scoring.
+5. **Measure** depth and effort for scoring. A decision where L0.2 is not applicable, or where no plan was produced, counts as not planned (depth 0) when measuring how much the policy plans: no plan shaped that action. Being left out of step 3 only means the code is not blamed for a run with no choice.
 
 **Optional, on request:** Appendix A (A1 which variant, A2 plan quality). Validating the catalogue itself (step 2) always runs every property, optional ones included.
 
@@ -121,12 +121,13 @@ When the tool checks a policy, it does the following by default:
 
 - **O:** O1 and O3 below: at least two predicted next states were scored, and the best one was chosen.
 - **W:** a node besides the roots was selected from the frontier (compared by the frontier's order and goal-tested), or a path to a non-root goal was returned. A search that only generated the roots' neighbours and stopped (a stuck search) compared nothing and fails.
-- **T:** a node besides the roots was added (each new node is goal-tested against the goal region).
+- **T:** a node besides the roots was added (each new node is goal-tested against the goal region). If none was added, every step the loop tried must have been blocked (third exception below); a clear step that was thrown away fails L0.2.
 
 L0.2 is not applicable when there is nothing to decide:
 
 - the current state has fewer than two legal moves, so there is no choice to make;
 - the start is already a goal, so the search can stop without looking ahead (e.g. BFS takes the start from the queue, sees it is a goal and returns it). A search that looks further anyway still passes. Added on 16 Dec after exhaustive checking of all grids up to 3×3 found it: the correct BFS failed L0.2 on all 4,500 such grids, a case the random grids of step 2 never produced.
+- (T only) every step the loop tried from the roots was blocked, so the tree never grew: the start is boxed in, or every sample so far led into an obstacle. This is the sampling-tree form of "fewer than two legal moves". A step counts as tried when the loop ran an iteration; it is judged as the step from the nearest root towards that iteration's target, by the policy's own checks (A3). A loop that ran no iteration at all still fails. Added on 17 Dec after a bounded check of the integer RRT with 2 samples found it: on a fixed map, the correct RRT added no node for 625 of the 28,561 sample pairs because both steps hit the obstacle. With 1,500 iterations in step 2 it never happened.
 
 **Depth and effort are scored, not checked.** L0.2 says whether a decision looks ahead. How far it looks (depth: 1 for one-step choice, the parent-chain length for W and T) and how much it compares (predicted states compared) are measurements for the scoring step. One-step look-ahead therefore counts as search with a low score. This differs from the old analyzer, whose effort M = expanded nodes − 1 gives one-step look-ahead zero.
 
