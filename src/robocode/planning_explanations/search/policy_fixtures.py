@@ -499,6 +499,8 @@ POLICY_FIXTURES = {
 }
 
 GROUND_TRUTH = {
+    "rrt_connect": "RRT-Connect at reset, followed by a waypoint controller",
+    "rrt_once": "Single-tree RRT at reset, followed by a waypoint controller",
     "plan_once": "A* once at initialization; follows the cached path",
     "discarded_search": (
         "Discards A* result; follows independently constructed goal waypoints"
