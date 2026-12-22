@@ -411,6 +411,10 @@ class RrtReplay:
         """How many step limits long `step` is (a wrapped difference)."""
         return float(limit_ratios(step[None], self.caps, self.spec)[0])
 
+    def steps_between(self, start, end) -> float:
+        """Distance in steering steps, taking the short way around angular axes."""
+        return self.steps(self._difference(np.asarray(end, dtype=float) - start))
+
     def extend(self, tree: int, target: np.ndarray) -> tuple[int, np.ndarray, float]:
         """The node nearest the target, one bounded step from it toward it, and
         how far beyond one step the target was (1.0: reached)."""

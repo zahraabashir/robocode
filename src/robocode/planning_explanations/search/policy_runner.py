@@ -22,10 +22,13 @@ import time as real_time
 import types
 from collections import Counter, deque
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from itertools import compress, islice
 from operator import is_not
 from typing import Any
+
+import numpy as np
 
 from .selectors import locate, path_steps
 
@@ -379,8 +382,6 @@ def _tree_part(value) -> Any:
     if type(value) not in (list, tuple) or not value:
         return None
     # Only reached for the policy's own objects, which numpy-using policies hold.
-    import numpy as np  # pylint: disable=import-outside-toplevel
-
     if all(v is None or type(v) is int for v in value):
         return np.array([-1 if v is None else v for v in value], dtype=np.int64)
     first = value[0]
@@ -450,8 +451,6 @@ def _array_change(value, shadow) -> tuple | None:
     equal, ("n", shape, flat indices, new numbers) when few entries changed or
     rows were added, else a full read-only copy ("N", array)."""
     # Only reached with numpy arrays at hand, so numpy is already loaded.
-    import numpy as np  # pylint: disable=import-outside-toplevel
-
     if (
         shadow is not None
         and shadow.dtype == value.dtype
@@ -1197,6 +1196,10 @@ class Session:
         # A re-executed call starts from its original call's clock reading.
         self.clock = clock
         self.runs: list[RunRecord] = []
+        # Check 2 may replace one finished search result before its caller reads it.
+        self.on_loop_exit: Callable[[RunRecord, dict], None] | None = None
+        self.on_method_exit: Callable[[], None] | None = None
+        self.proposal_override: tuple[str, int, Callable] | None = None
         self.stack: list[str] = []
         self.edits = 0
         self._ordinals: dict[str, int] = {}
@@ -1239,6 +1242,17 @@ class Recorder:
     def __init__(self) -> None:
         self.sessions: list[Session] = []
         self.random = RandomWatch()
+
+    def proposal_for(self, site: str) -> Callable | None:
+        """A candidate supplies proposals only inside its designated loop invocation."""
+        if self.sessions:
+            session = self.sessions[-1]
+            override = session.proposal_override
+            if override and site == override[0]:
+                for run in reversed(session.active):
+                    if run.site == site:
+                        return override[2] if run.ordinal == override[1] else None
+        return None
 
     def _moved(self, session: Session) -> None:
         """Random numbers drawn since the last checkpoint belong to the innermost
@@ -1293,7 +1307,12 @@ class Recorder:
     def end(self) -> None:
         """Method exit, including exits by exception."""
         if self.sessions and self.sessions[-1].stack:
-            self.sessions[-1].stack.pop()
+            session = self.sessions[-1]
+            try:
+                if session.on_method_exit is not None:
+                    session.on_method_exit()
+            finally:
+                session.stack.pop()
 
     def library(self, site: str, function):
         """A library graph search is about to run: one (unreadable) run of it."""
@@ -1399,6 +1418,8 @@ class Recorder:
             session.record(run, kind, values)
             # A run is never recorded again after it ends.
             run.capture.finish()
+        if session.on_loop_exit is not None:
+            session.on_loop_exit(run, values)
 
 
 def _move_row(table, index: int, entry) -> None:
@@ -1413,8 +1434,6 @@ def _move_row(table, index: int, entry) -> None:
 def _rows(table, stop: int):
     """The first `stop` nodes of a list of points or a numpy table, as an
     array, or None if they are not all points of one size."""
-    import numpy as np  # pylint: disable=import-outside-toplevel
-
     try:
         rows = np.asarray(table[:stop], dtype=float)
     except (TypeError, ValueError):
@@ -1426,8 +1445,6 @@ def _tree_copies(values: dict, target, index: int) -> list:
     """Other live tables holding the same nodes as `target` up to and including
     row `index` (a numpy mirror of a list tree, or the other way round): in a
     variable, a short list, tuple or dict, or a helper object's attribute."""
-    import numpy as np  # pylint: disable=import-outside-toplevel
-
     prefix = _rows(target, index + 1)
     if prefix is None:
         return []
@@ -1911,7 +1928,7 @@ def fresh_names(loop: ast.For | ast.While) -> list[str]:
 
 
 class _Transformer(ast.NodeTransformer):
-    """Wrap loops and class methods; the original statements are untouched.
+    """Wrap loops and methods. A candidate replay can patch one loop before wrapping.
 
     Every `while` loop is a part. A `for` loop is a part when no other loop of the
     same function encloses it: an inner `for` (a search's neighbour loop) would
@@ -1920,10 +1937,15 @@ class _Transformer(ast.NodeTransformer):
     """
 
     def __init__(
-        self, source: str, aliases: dict[str, str] | None = None, file: str = ""
+        self,
+        source: str,
+        aliases: dict[str, str] | None = None,
+        file: str = "",
+        loop_patch: Callable | None = None,
     ) -> None:
         self.lines = source.splitlines()
         self.aliases = aliases or {}
+        self.loop_patch = loop_patch
         # A helper module's sites are named after its file (planner.py:12:8:While);
         # approach.py keeps plain line:column:kind names.
         self.file = file
@@ -2025,6 +2047,8 @@ class _Transformer(ast.NodeTransformer):
             self.loops.pop()
             return node
         site = self._site(node, "For", iterates=_iterated(node.iter))
+        if self.loop_patch:
+            self.loop_patch(site, node)
         self.loops.append(site)
         self.generic_visit(node)
         self.loops.pop()
@@ -2047,6 +2071,8 @@ class _Transformer(ast.NodeTransformer):
     def visit_While(self, node: ast.While):  # pylint: disable=invalid-name
         """Before each test, after exit, and a fresh run on every loop entry."""
         site = self._site(node, "While")
+        if self.loop_patch:
+            self.loop_patch(site, node)
         self.loops.append(site)
         self.generic_visit(node)
         self.loops.pop()
@@ -2201,6 +2227,27 @@ def _check_reserved(tree: ast.AST) -> None:
             raise UnsupportedProgram("Reserved identifier")
 
 
+def _random_state() -> tuple:
+    return random.getstate(), np.random.get_state()
+
+
+@contextmanager
+def _isolated_randomness(*, seed=None, state=None):
+    """Keep policy trials and analyzer probes out of each other's random streams."""
+    previous = _random_state()
+    try:
+        if seed is not None:
+            random.seed(seed)
+            np.random.seed(seed % 2**32)
+        elif state is not None:
+            random.setstate(state[0])
+            np.random.set_state(state[1])
+        yield
+    finally:
+        random.setstate(previous[0])
+        np.random.set_state(previous[1])
+
+
 class PolicyProgram:
     """Plain and instrumented compilations of one trusted policy module.
 
@@ -2215,6 +2262,8 @@ class PolicyProgram:
         source: str,
         class_name: str = "GeneratedApproach",
         modules: dict[str, str] | None = None,
+        *,
+        loop_patch: Callable | None = None,
     ) -> None:
         self.source = source
         self.class_name = class_name
@@ -2233,7 +2282,7 @@ class PolicyProgram:
         _check_reserved(tree)
         self.plain = compile(tree, FILENAME, "exec")
         transformed = copy.deepcopy(tree)
-        transformer = _Transformer(source, import_aliases(tree))
+        transformer = _Transformer(source, import_aliases(tree), loop_patch=loop_patch)
         transformed = transformer.visit(transformed)
         for node in transformed.body:
             if isinstance(node, ast.ClassDef) and node.name == class_name:
@@ -2246,7 +2295,9 @@ class PolicyProgram:
         for name, text in modules.items():
             helper_tree = ast.parse(text)
             _check_reserved(helper_tree)
-            helper = _Transformer(text, import_aliases(helper_tree), f"{name}.py")
+            helper = _Transformer(
+                text, import_aliases(helper_tree), f"{name}.py", loop_patch
+            )
             instrumented = helper.visit(copy.deepcopy(helper_tree))
             filename = helper_filename(name)
             self.modules[name] = HelperModule(
@@ -2259,6 +2310,7 @@ class PolicyProgram:
             self.sites.update(helper.sites)
         self.recorder = Recorder()
         self.clock = FakeClock()
+        self.probe_random_state: tuple | None = None
 
     def _importer(self, instrumented: bool, namespaces: list[dict]) -> dict[str, Any]:
         """`import planner` gets a fresh copy of the policy's own planner.py (plain or
@@ -2323,7 +2375,13 @@ class PolicyProgram:
         if session.clock is not None:
             self.clock.now = session.clock
         try:
-            return getattr(policy, method)(*args)
+            streams = (
+                _isolated_randomness(state=self.probe_random_state)
+                if session.clock is not None and self.probe_random_state is not None
+                else nullcontext()
+            )
+            with streams:
+                return getattr(policy, method)(*args)
         finally:
             self.recorder.sessions.pop()
             if session.clock is not None:
@@ -2331,24 +2389,50 @@ class PolicyProgram:
                 self.clock.now = resumed
 
 
+def plan_points(value, dimensions=(2, 3)) -> tuple | None:
+    """Normalize waypoint coordinates of an allowed size, preserving an empty cache."""
+    if type(value) not in (list, tuple):
+        return None
+    points: list[tuple] = []
+    for item in value:
+        try:
+            if len(item) not in dimensions or (points and len(item) != len(points[0])):
+                return None
+            points.append(tuple(float(v) for v in item))
+        except (TypeError, ValueError):
+            return None
+    return tuple(points)
+
+
 def plan_attributes(policy) -> dict[str, tuple]:
-    """Instance attributes holding a list of 2-D points or of (x, y, angle)
-    poses, all of one size (empty lists included)."""
-    found = {}
-    for name, value in vars(policy).items():
-        if type(value) not in (list, tuple):
-            continue
-        points: list[tuple] = []
-        for item in value:
-            try:
-                if len(item) not in (2, 3) or (points and len(item) != len(points[0])):
-                    break
-                points.append(tuple(float(v) for v in item))
-            except (TypeError, ValueError):
-                break
+    """The instance attributes that hold waypoint sequences."""
+    return {
+        name: points
+        for name, value in vars(policy).items()
+        if (points := plan_points(value)) is not None
+    }
+
+
+@contextmanager
+def intercept_plan_write(policy, attribute: str, replace: Callable) -> Iterator[None]:
+    """Substitute one cache's writes before consumption in a fresh replay class."""
+    cls: Any = type(policy)
+    setter = cls.__setattr__
+    own = cls.__dict__.get("__setattr__")
+
+    def write(instance, name, value) -> None:
+        if instance is policy and name == attribute:
+            value = replace(value)
+        setter(instance, name, value)
+
+    cls.__setattr__ = write
+    try:
+        yield
+    finally:
+        if own is None:
+            del cls.__setattr__
         else:
-            found[name] = tuple(points)
-    return found
+            cls.__setattr__ = own
 
 
 @dataclass
@@ -2387,13 +2471,44 @@ def run_episode(
     after_call: Callable | None = None,
     instrumented: bool = True,
     capture: bool = True,
+    after_state: Callable | None = None,
+    before_call: Callable | None = None,
+    override_call: tuple[int, Callable] | None = None,
 ) -> EpisodeTrace:
     """Run one episode; callback receives pre-call copies and the live post-state.
 
     With `capture=False` the instrumented policy only counts runs per part.
-    The callback must copy the post-state before any counterfactual execution.
+    before_call sees the input while the simulator is at that state. after_state
+    sees reset and each primitive successor, including the terminal observation.
     """
+    with _isolated_randomness(seed=int(case[1])):
+        return _run_episode(
+            program,
+            domain,
+            case,
+            after_call,
+            instrumented,
+            capture,
+            after_state,
+            before_call,
+            override_call,
+        )
+
+
+def _run_episode(
+    program,
+    domain,
+    case,
+    after_call,
+    instrumented,
+    capture,
+    after_state,
+    before_call,
+    override_call,
+) -> EpisodeTrace:
     state, info = domain.reset(case)
+    if after_state is not None:
+        after_state(state, None)
     program.clock.reset()
     policy = program.policy_class(instrumented)(
         domain.action_space, domain.observation_space, {}
@@ -2401,15 +2516,21 @@ def run_episode(
     calls: list[CallRecord] = []
 
     def invoke(index: int, method: str, args: tuple):
+        if before_call is not None:
+            before_call(args[0])
         before = (
             (copy.deepcopy(policy), domain.copy_state(args[0]))
             if after_call is not None
             else None
         )
         session = Session(capture=instrumented and capture)
+        call_streams = _random_state() if after_call is not None else None
         plans_before = plan_attributes(policy)
         started = program.clock.now
-        result = program.call(policy, method, args, session)
+        if override_call is not None and index == override_call[0]:
+            result = override_call[1](policy, method, args, session)
+        else:
+            result = program.call(policy, method, args, session)
         record = CallRecord(
             index,
             method,
@@ -2422,7 +2543,13 @@ def run_episode(
         calls.append(record)
         if after_call is not None:
             assert before is not None
-            after_call(record, before[0], before[1], args[1:], policy)
+            previous_streams = program.probe_random_state
+            program.probe_random_state = call_streams
+            try:
+                with _isolated_randomness():
+                    after_call(record, before[0], before[1], args[1:], policy)
+            finally:
+                program.probe_random_state = previous_streams
         return result
 
     invoke(0, "reset", (state, info))
@@ -2430,6 +2557,8 @@ def run_episode(
     for index in range(1, domain.max_steps(case) + 1):
         action = invoke(index, "get_action", (state,))
         state, terminated, truncated = domain.step(action)
+        if after_state is not None:
+            after_state(state, calls[-1].action)
         steps = index
         if terminated or truncated:
             solved = bool(terminated)

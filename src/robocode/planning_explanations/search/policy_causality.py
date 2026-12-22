@@ -388,9 +388,8 @@ def judge_probe(rule, binding, points, engine, patched, point, observed) -> dict
     }
 
 
-def _install(policy, attribute, points) -> None:
-    """Replace the actual cache, preserving list aliases and point types."""
-    original = getattr(policy, attribute)
+def replace_waypoints(original, points) -> list | tuple:
+    """Materialize a predicted plan using the controller's point and cache types."""
     sample = original[0] if len(original) else ()
     values: list
     if isinstance(sample, np.ndarray):
@@ -401,8 +400,16 @@ def _install(policy, attribute, points) -> None:
         values = list(points)
     if isinstance(original, list):
         original[:] = values
-    else:
-        setattr(policy, attribute, tuple(values))
+        return original
+    return tuple(values)
+
+
+def _install(policy, attribute, points) -> None:
+    """Replace the actual cache, preserving list aliases and point types."""
+    original = getattr(policy, attribute)
+    replacement = replace_waypoints(original, points)
+    if replacement is not original:
+        setattr(policy, attribute, replacement)
 
 
 def _same(left, right) -> bool:

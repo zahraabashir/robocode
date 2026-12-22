@@ -40,6 +40,13 @@ from .policy_causality import (
     propose_rules,
 )
 from .policy_fit import fit_role
+from .policy_grounding import grounding_summary
+from .policy_grounding_adapters import (
+    PROTOCOL,
+    EpisodeGrounding,
+    site_groundings,
+    validate_rule,
+)
 from .policy_rrt import (
     RRT_GRAMMAR,
     RrtExplanation,
@@ -50,6 +57,7 @@ from .policy_rrt import (
     rrt_from_data,
     rrt_proposals,
 )
+from .policy_rrt_grounding import RRT_RULES, find_proposal
 from .policy_rrt_plans import (
     TREE_READOUT,
     check_tree_chain,
@@ -635,6 +643,7 @@ class FrozenPolicyBank:
                     "selected": part["selected"],
                     "readout": part["readout"],
                     "plan_rules": part.get("plan_rules", []),
+                    **({"grounding": part["grounding"]} if "grounding" in part else {}),
                 }
                 for site, part in sorted(self.parts.items())
             },
@@ -682,6 +691,7 @@ def load_policy_bank(path: Path) -> FrozenPolicyBank:
             "selected": part["selected"],
             "readout": part["readout"],
             "plan_rules": part["plan_rules"],
+            **({"grounding": part["grounding"]} if "grounding" in part else {}),
         }
         for site, part in data["parts"].items()
     }
@@ -695,7 +705,20 @@ def load_policy_bank(path: Path) -> FrozenPolicyBank:
     )
     if bank.fingerprint != data["fingerprint"]:
         raise ValueError("Frozen bank integrity check failed")
+    _validate_groundings(parts)
     return bank
+
+
+def _validate_groundings(parts: dict) -> None:
+    """Keep earlier goal evidence out of paired-execution phase summaries."""
+    for part in parts.values():
+        if "grounding" in part:
+            if part["grounding"].get("protocol") != PROTOCOL:
+                raise ValueError(
+                    "This frozen bank uses an earlier Check 2 goal criterion. "
+                    "Rediscover it to collect paired task executions."
+                )
+            validate_rule(part["grounding"]["rule"])
 
 
 def _sample_runs(counts: dict, producers: dict, phase: str, case, limit: int) -> dict:
@@ -757,7 +780,10 @@ class EpisodeAnalyzer:
     and the read-out names to try when linking plans.
     """
 
-    def __init__(self, program, domain, parts: dict, case, phase: str, limits) -> None:
+    def __init__(
+        self, program, domain, parts: dict, case, phase: str, limits, grounding=None
+    ) -> None:
+        self.grounding = grounding
         self.program, self.domain, self.parts = program, domain, parts
         self.case, self.phase, self.limits = case, phase, limits
         self.sampled: dict[str, set] = {}
@@ -884,6 +910,32 @@ class EpisodeAnalyzer:
                 self._probe_tree(call, run, before, entry, engines)
             else:
                 self._probe(call, run, before, after, entry, engines)
+        if "grounding" in part:
+            survivors = {
+                i: pair
+                for i, pair in engines.items()
+                if entry["explanations"][i]["status"] == "supported"
+            }
+            assert self.grounding is not None
+            binding = part["grounding"]
+            results = self.grounding.check(
+                binding["rule"],
+                survivors,
+                start_trees=binding.get("start_trees"),
+                development=self.phase == "development",
+            )
+            self.grounding.schedule(
+                part,
+                call,
+                run,
+                before[1],
+                after,
+                survivors,
+                results,
+                self.phase == "development",
+            )
+            for identifier, evidence in results.items():
+                entry["explanations"][identifier]["environment"] = evidence
         selected = part["selected"]
         if selected is None:
             supported = [
@@ -1118,14 +1170,40 @@ def analyze_episode(
     program: PolicyProgram, domain, parts: dict, case, phase: str, limits
 ) -> dict:
     """Plain run, a counting run, then one replay with every check and probe."""
-    plain = run_episode(program, domain, case, instrumented=False)
+    grounding = (
+        EpisodeGrounding(domain)
+        if any("grounding" in p for p in parts.values())
+        else None
+    )
+    needs_trials = any(
+        p["grounding"]["rule"]["kind"] != "unavailable"
+        for p in parts.values()
+        if "grounding" in p and p["status"] == "search"
+    )
+    plain = run_episode(
+        program,
+        domain,
+        case,
+        instrumented=False,
+        after_state=grounding.observe if grounding and needs_trials else None,
+    )
+    if grounding and needs_trials:
+        grounding.collect(case, parts)
     counts, producers, counted = _count_runs(program, domain, case)
-    analyzer = EpisodeAnalyzer(program, domain, parts, case, phase, limits)
+    analyzer = EpisodeAnalyzer(program, domain, parts, case, phase, limits, grounding)
     analyzer.sampled = _sample_runs(counts, producers, phase, case, limits.probed_runs)
-    full = run_episode(program, domain, case, after_call=analyzer)
+    full = run_episode(
+        program,
+        domain,
+        case,
+        after_call=analyzer,
+        before_call=grounding.capture_input if grounding and needs_trials else None,
+    )
     actions = [c.action for c in plain.calls]
     if actions != counted or actions != analyzer.actions:
         raise AssertionError("Observation changed the policy's actions")
+    if grounding:
+        grounding.finish_executions(program, case)
     finish_chains(analyzer.history)
     # Rotation identifies cache consumers; the followed version's chain evidence
     # says whether that cache is known to come from search.
@@ -1141,6 +1219,7 @@ def analyze_episode(
         "calls": analyzer.calls,
         "versions": analyzer.history,
         "run_counts": counts,
+        **({"environment_trials": grounding.manifest()} if grounding else {}),
     }
 
 
@@ -1384,6 +1463,7 @@ def _bank_parts(bank_parts: dict) -> dict:
             "selected": part["selected"],
             "readouts": [part["readout"]] if part["readout"] else [],
             "plan_rules": part.get("plan_rules", []),
+            **({"grounding": part["grounding"]} if "grounding" in part else {}),
         }
         for site, part in bank_parts.items()
     }
@@ -1455,6 +1535,8 @@ def discover_policy(
     development,
     validation,
     limits: PolicyLimits = PolicyLimits(),
+    *,
+    groundings: dict[str, dict] | None = None,
 ) -> FrozenPolicyBank:
     """Bank every part on development episodes; held-out episodes stay unexecuted."""
     development, validation = tuple(development), tuple(validation)
@@ -1540,8 +1622,24 @@ def discover_policy(
         reason = unreadable_reason(signature)
         audit["parts"][site].update(worklist=signature, unreadable=reason)
         parts[site]["status"] = UNREADABLE if reason else "not_search_shaped"
+    groundings = site_groundings(program, domain, parts, runs, groundings)
     del traces, runs
-    # Paired edits and plan links on development; validation is still untouched.
+    for site, rule in groundings.items():
+        grounding = {"protocol": PROTOCOL, "rule": rule}
+        if rule["kind"] in RRT_RULES:
+            grounding["proposals"] = {
+                e.identifier: asdict(driver)
+                for e in parts[site].get("explanations", [])
+                if isinstance(e, RrtExplanation)
+                and (driver := find_proposal(program, e)) is not None
+            }
+            if any(
+                isinstance(e, RrtExplanation) and e.spec.trees == 2
+                for e in parts[site].get("explanations", [])
+            ):
+                grounding["start_trees"] = {}
+        parts[site]["grounding"] = grounding
+    # Paired edits, grounding and plan links on development.
     analyses = [
         analyze_episode(program, domain, parts, case, "development", limits)
         for case in development
@@ -1550,6 +1648,10 @@ def discover_policy(
         if part["status"] != "search":
             part.setdefault("selected", None)
             part["readout"] = ""
+            if "grounding" in part:
+                part["grounding"].update(
+                    development=grounding_summary(analyses, site, []), selected=None
+                )
             continue
         site_runs = [r for a in analyses for r in a["runs"] if r["site"] == site]
         bank, means = [], {}
@@ -1569,6 +1671,23 @@ def discover_policy(
         # not to an identifier that changes with the spec's fields.
         pick = _first_best if sampling(part) else _best
         part["selected"] = pick(means) if means else None
+        if "grounding" in part:
+            for key in ("proposals", "rrt_outputs", "start_trees"):
+                if key in part["grounding"]:
+                    part["grounding"][key] = {
+                        i: binding
+                        for i, binding in part["grounding"][key].items()
+                        if i in means
+                    }
+            dev = grounding_summary(analyses, site, means)
+            grounded = {
+                i: score
+                for i, score in means.items()
+                if dev["candidates"][i]["combined"] == "supported"
+            }
+            part["grounding"].update(
+                development=dev, selected=pick(grounded) if grounded else None
+            )
         counts = {
             name: sum(
                 name in v["links"]
@@ -1591,12 +1710,30 @@ def discover_policy(
             "selected": p.get("selected"),
             "readout": p.get("readout", ""),
             "plan_rules": p.get("plan_rules", []),
+            **({"grounding": p["grounding"]} if "grounding" in p else {}),
         }
         for site, p in parts.items()
     }
-    audit["development"] = [
-        {"case": a["case"], "accounting": account(a)} for a in analyses
-    ]
+    audit["development"] = []
+    for analysis in analyses:
+        episode = {"case": analysis["case"], "accounting": account(analysis)}
+        if groundings:
+            episode["environment_trials"] = analysis["environment_trials"]
+            episode["grounding_runs"] = [
+                {
+                    "site": r["site"],
+                    "call": r["call"],
+                    "ordinal": r["ordinal"],
+                    "evidence": {
+                        i: v["environment"]
+                        for i, v in r["explanations"].items()
+                        if "environment" in v
+                    },
+                }
+                for r in analysis["runs"]
+                if r["site"] in groundings
+            ]
+        audit["development"].append(episode)
     return FrozenPolicyBank(
         program.digest,
         domain.describe(),
@@ -1612,6 +1749,12 @@ def validate_policy(program: PolicyProgram, domain, bank: FrozenPolicyBank) -> d
     """Fresh episodes under the frozen bank; nothing is refitted or reselected."""
     if program.digest != bank.source_digest:
         raise ValueError("Frozen bank belongs to a different source")
+    _validate_groundings(bank.parts)
+    if (
+        any("grounding" in p for p in bank.parts.values())
+        and domain.describe() != bank.domain
+    ):
+        raise ValueError("Frozen grounding belongs to a different physical domain")
     parts = _bank_parts(bank.parts)
     episodes = []
     for case in bank.validation:
@@ -1644,5 +1787,15 @@ def validate_policy(program: PolicyProgram, domain, bank: FrozenPolicyBank) -> d
         "fingerprint": bank.fingerprint,
         "episodes": episodes,
         "bank_validation": statuses,
+        "grounding_validation": {
+            site: grounding_summary(
+                episodes,
+                site,
+                [e.identifier for e in part["explanations"]],
+                part["grounding"]["development"]["candidates"],
+            )
+            for site, part in bank.parts.items()
+            if "grounding" in part
+        },
         "summary": summarize(episodes),
     }

@@ -28,6 +28,7 @@ from robocode.planning_explanations.search.policy_fixtures import (
     PLAN_ONCE,
     POLICY_FIXTURES,
 )
+from robocode.planning_explanations.search.policy_grounding_adapters import AffineGrid
 from robocode.planning_explanations.search.policy_runner import (
     PolicyProgram,
     observe_episode,
@@ -288,6 +289,11 @@ class ControlPolicyTest(unittest.TestCase):
         self.assertEqual(row["followed_plan_share"], 1.0)
         self.assertEqual(row["attributed_expansion_events"], row["expansion_events"])
         versions = self.results["reach_then_pick"][2]["episodes"][0]["versions"]
+        validation = self.results["reach_then_pick"][2]
+        (checked,) = validation["grounding_validation"].values()
+        self.assertGreater(checked["combined_supported"], 0)
+        choice = checked["example"]["task_execution"]["selection"]
+        self.assertTrue(choice["same_waypoint"])
         probes = [p for v in versions for c in v["chains"] for p in c["probes"]]
         # Edits that lose or move the destination are out of the readout's domain.
         self.assertFalse([p for p in probes if p["status"] == "rejected"])
@@ -302,6 +308,12 @@ class ControlPolicyTest(unittest.TestCase):
         """Renamed, nested search storage changes no count."""
         mapping = self.selected("nested_renamed").mapping
         self.assertTrue(all("[" in path for path in (mapping.frontier, mapping.costs)))
+        for name in ("plan_once", "nested_renamed"):
+            _, bank, validation = self.results[name]
+            (site,) = validation["grounding_validation"]
+            rule = bank.parts[site]["grounding"]["rule"]
+            self.assertEqual(rule["kind"], "affine-grid")
+            self.assertEqual(rule["axes"], ((0.1, 0.0), (0.0, 0.1)))
         for key in ("planning_events", "expansion_events", "max_expanded_depth"):
             self.assertEqual(
                 self.program_row("nested_renamed")[key],
@@ -434,7 +446,8 @@ class KinderPolicyTest(unittest.TestCase):
 
         program = PolicyProgram(kinder_source())
         domain = KinderDomain()
-        bank = discover_policy(program, domain, ((1, 0),), ((3, 100),))
+        self.addCleanup(domain.env.close)
+        bank = discover_policy(program, domain, ((1, 0),), ((1, 100), (3, 100)))
         search = {
             program.sites[s]["function"]: p
             for s, p in bank.parts.items()
@@ -466,6 +479,114 @@ class KinderPolicyTest(unittest.TestCase):
             0,
         )
         self.assertEqual(development["followed_disproved_plan"], 0)
+        sites = {
+            program.sites[s]["function"]: s
+            for s, p in bank.parts.items()
+            if "grounding" in p
+        }
+        self.assertEqual(set(sites), set(search))
+        site = sites["GeneratedApproach._make_carry_path"]
+        init = sites["GeneratedApproach.reset"]
+        rule = bank.parts[site]["grounding"]["rule"]
+        self.assertEqual((rule["kind"], rule["origin"]), ("affine-grid", (0.12, 0.12)))
+        dev = bank.parts[site]["grounding"]["development"]
+        self.assertEqual(
+            (dev["runs"], dev["check1_supported"], dev["combined_supported"]), (1, 2, 2)
+        )
+        recordings = bank.audit["development"][0]["grounding_runs"]
+        (record,) = (r for r in recordings if r["site"] == site)
+        chart = AffineGrid(rule["origin"], rule["axes"])
+        for result in record["evidence"].values():
+            self.assertEqual(result["status"], "supported", result)
+            replay = result["task_execution"]
+            self.assertEqual(
+                (replay["substitutions"], replay["controller_output"]),
+                (1, "carry_path"),
+            )
+            for arm in ("ordinary", "candidate"):
+                self.assertTrue(replay[arm]["solved"])
+                self.assertEqual(replay[arm]["steps"], 232)
+                self.assertEqual(chart.project(replay[arm]["observation"]), (33, 8))
+            self.assertEqual(result["abstract_goal_cell"], (34, 7))
+            self.assertEqual(result["missing_actions"], [])
+            self.assertEqual(len(result["witnesses"]), 4)
+
+        def check_spot(result, cell, solved, steps):
+            self.assertEqual(result["status"], "supported" if solved else "rejected")
+            replay = result["task_execution"]
+            self.assertEqual(
+                (replay["substitutions"], replay["controller_output"]), (1, "path")
+            )
+            choice = replay["selection"]
+            self.assertEqual(tuple(choice["candidate_endpoint"]), cell)
+            self.assertTrue(choice["same_ordered_search_result"])
+            self.assertEqual(choice["ordinary_waypoint"], choice["candidate_waypoint"])
+            for arm in ("ordinary", "candidate"):
+                self.assertEqual(
+                    (replay[arm]["solved"], replay[arm]["steps"]), (solved, steps)
+                )
+
+        initial = [r for r in recordings if r["site"] == init]
+        self.assertEqual([r["call"] for r in initial], [0, 80])
+        for record, cell in zip(initial, ((35, 33), (35, 38)), strict=True):
+            for result in record["evidence"].values():
+                check_spot(result, cell, True, 232)
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "frozen.json"
+            bank.save(path)
+            frozen = load_policy_bank(path)
+        self.assertEqual(bank.fingerprint, frozen.fingerprint)
+        validation = validate_policy(program, domain, frozen)
+        compared = validation["grounding_validation"][site]
+        self.assertEqual(
+            (
+                compared["runs"],
+                compared["check1_supported"],
+                compared["check2_supported"],
+                compared["combined_supported"],
+            ),
+            (1, 2, 2, 2),
+        )
+        self.assertTrue(
+            all(v["combined"] == "supported" for v in compared["candidates"].values())
+        )
+        episodes = {tuple(e["case"]): e["runs"] for e in validation["episodes"]}
+        (reach_run,) = (r for r in episodes[(1, 100)] if r["site"] == init)
+        for result in reach_run["explanations"].values():
+            check_spot(result["environment"], (14, 39), True, 143)
+        difficult = [r for r in episodes[(3, 100)] if r["site"] == init]
+        for result in difficult[0]["explanations"].values():
+            check_spot(result["environment"], (16, 39), False, 750)
+        self.assertEqual(
+            [r["call"] for r in difficult], [0, 97, 218, 339, 460, 581] + [702] * 5
+        )
+        for run in difficult:
+            for result in run["explanations"].values():
+                evidence = result["environment"]
+                if run["call"] == 702:
+                    self.assertEqual(evidence["status"], "unresolved")
+                    self.assertEqual(
+                        evidence["reason"], "selection_readout_unavailable"
+                    )
+                else:
+                    self.assertEqual(evidence["reason"], "task_not_solved")
+                    self.assertTrue(
+                        evidence["task_execution"]["selection"]["same_waypoint"]
+                    )
+        (run,) = (r for r in episodes[(1, 100)] if r["site"] == site)
+        self.assertFalse(any(r["site"] == site for r in episodes[(3, 100)]))
+        for explanation in run["explanations"].values():
+            evidence = explanation["environment"]
+            self.assertEqual(evidence["root"]["mapped"], evidence["root"]["expected"])
+            replay = evidence["task_execution"]
+            self.assertEqual(replay["substitutions"], 1)
+            for arm in ("ordinary", "candidate"):
+                self.assertEqual(
+                    (replay[arm]["solved"], replay[arm]["steps"]), (True, 143)
+                )
+            self.assertEqual(len(evidence["witnesses"]), 4)
+            self.assertEqual(evidence["attributed_policy_work"], 0)
 
 
 if __name__ == "__main__":

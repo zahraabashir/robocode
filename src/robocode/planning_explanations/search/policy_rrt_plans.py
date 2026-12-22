@@ -59,10 +59,7 @@ def _point(engine, node: tuple[int, int]) -> np.ndarray:
 
 def _within_step(engine, start: np.ndarray, end) -> bool:
     """`end` is no more than one step from `start` under the step limit."""
-    step = np.asarray(end, dtype=float) - start
-    for j in engine.spec.wrap:
-        step[j] = (step[j] + math.pi) % (2 * math.pi) - math.pi
-    return engine.steps(step) <= 1.0 + REACH
+    return engine.steps_between(start, end) <= 1.0 + REACH
 
 
 def on_tree_path(plan, engine) -> list[tuple[int, int]] | None:

@@ -348,6 +348,18 @@ class GridSearch:
         low = self.frontier[0][0]
         return {e[-1] for e in self.frontier if e[0] == low}
 
+    def allows_move(self, source: Cell, di: int, dj: int) -> bool:
+        """The model's feasibility test for one of its declared offsets."""
+        if self.spec.model == "open":
+            return True
+        assert self.free is not None
+        x, y = source
+        if not self.free((x + di, y + dj)):
+            return False
+        return not (self.spec.corners == "no_cut" and di and dj) or (
+            self.free((x + di, y)) and self.free((x, y + dj))
+        )
+
     def step(self, prefer: Cell | None = None) -> GridTransition:
         """Advance one loop iteration without reading any concrete snapshot.
 
@@ -373,20 +385,8 @@ class GridSearch:
         base = self._expansion_cost(entry, node)
         for di, dj in self.spec.offsets:
             child = (node[0] + di, node[1] + dj)
-            if self.spec.model != "open":
-                assert self.free is not None
-                if not self.free(child):
-                    continue
-                if (
-                    self.spec.corners == "no_cut"
-                    and di
-                    and dj
-                    and not (
-                        self.free((node[0] + di, node[1]))
-                        and self.free((node[0], node[1] + dj))
-                    )
-                ):
-                    continue
+            if not self.allows_move(node, di, dj):
+                continue
             generated.append(child)
             candidate = base + self.spec.step_cost(di, dj)
             known = child in self.parents
