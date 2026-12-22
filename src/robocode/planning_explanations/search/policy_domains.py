@@ -10,6 +10,10 @@ import json
 import math
 import random
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from relational_structs import ObjectCentricState
 
 POLICIES = Path(__file__).with_name("policies")
 
@@ -17,6 +21,19 @@ POLICIES = Path(__file__).with_name("policies")
 # uses new seeds, including counts above the policy author's design counts.
 DEVELOPMENT = ((1, 0), (3, 1), (5, 2))
 VALIDATION = ((3, 100), (15, 101), (20, 102))
+
+
+def _axis_proposals(low, high):
+    """Short primitive rollouts in each control axis, independent of any search."""
+    neutral = [
+        max(float(lo), min(0.0, float(hi))) for lo, hi in zip(low, high, strict=True)
+    ]
+    for axis, (lo, hi) in enumerate(zip(low, high, strict=True)):
+        for end in (float(lo), float(hi)):
+            if end != neutral[axis]:
+                action = neutral.copy()
+                action[axis] = end
+                yield None, [tuple(action)] * 6
 
 
 class DiscWorld:
@@ -65,9 +82,24 @@ class DiscWorld:
         x, y = self.state["robot"]
         if self._free(x + dx, y + dy):
             self.state["robot"] = [x + dx, y + dy]
-        x, y = self.state["robot"]
-        gx, gy = self.state["goal"]
-        return copy.deepcopy(self.state), math.hypot(x - gx, y - gy) < 0.03, False
+        return copy.deepcopy(self.state), self.task_goal(self.state), False
+
+    @staticmethod
+    def task_goal(state) -> bool:
+        """The task's own success condition, shared with step()."""
+        return math.dist(state["robot"], state["goal"]) < 0.03
+
+    @staticmethod
+    def witness_proposals(_case, _interpretations):
+        """Propose legal primitive controls from a valid reset."""
+        return _axis_proposals((-0.035, -0.035), (0.035, 0.035))
+
+    @staticmethod
+    def witness_control_to(state, target) -> tuple:
+        """One legal primitive aimed at a physical waypoint for an action witness."""
+        return tuple(
+            max(-0.035, min(0.035, q - p)) for p, q in zip(state["robot"], target)
+        )
 
     @staticmethod
     def max_steps(case: tuple) -> int:
@@ -137,10 +169,18 @@ class KinderDomain:
         count, seed = case
         return self.env.reset(seed=seed, options={"object_count": count})
 
-    def step(self, action):
+    def step(self, action) -> tuple["ObjectCentricState", bool, bool]:
         """One simulator step."""
         state, _, terminated, truncated, _ = self.env.step(action)
         return state, terminated, truncated
+
+    def task_goal(self, _state) -> bool:
+        """The native task predicate at the current object-centric simulator state."""
+        return self.env.current_task_goal()
+
+    def witness_proposals(self, _case, _interpretations):
+        """Use the actual simulator control bounds."""
+        return _axis_proposals(self.action_space.low, self.action_space.high)
 
     def max_steps(self, case: tuple) -> int:
         """The evaluation harness's horizon for this count."""

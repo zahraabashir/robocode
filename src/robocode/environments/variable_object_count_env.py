@@ -398,6 +398,16 @@ class VariableObjectCountEnv(VariableCountEnv[ObjectCentricState, NDArray[Any]])
             {**info, "object_count": self._current_count},
         )
 
+    def current_task_goal(self) -> bool:
+        """Read success in the planar KinDER task without advancing the simulator."""
+        assert self._current_backend is not None, "Must call reset()"
+        task = self._current_backend._object_centric_env
+        evaluate = getattr(task, "_get_reward_and_done", None)
+        if evaluate is None:
+            raise NotImplementedError("This backend needs a native state-goal adapter")
+        _, success = evaluate()
+        return bool(success)
+
     def get_state(self) -> ObjectCentricState:
         assert self._current_ocs is not None, "Must call reset()"
         return self._current_ocs.copy()
