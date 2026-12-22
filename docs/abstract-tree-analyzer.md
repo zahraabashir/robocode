@@ -466,7 +466,7 @@ Recommendation: report solved, calls, the planning rate with its count, stuck se
 
 ## Assumptions
 
-Every result above rests on these 28 assumptions; each is a design choice or a bound that could be changed.
+These 29 assumptions describe the policies, experiment bounds and evidence used in the reports.
 
 ### Policies and environment
 
@@ -499,8 +499,8 @@ Every result above rests on these 28 assumptions; each is a design choice or a b
 ### Probes
 
 - **A17.** At most 8 runs per loop per episode are probed, plan producers first. Each gets 5 random edits, one targeted raise and its detours; a raise adds 2.0.
-- **A18.** In replays every copy receives the ordinary episode's observations. These are controlled probes, not new closed-loop episodes.
-- **A19.** A replay lasts at most 32 action calls.
+- **A18.** In the Check 1 plan-use replays every copy receives the ordinary episode's observations. These are controlled probes, not new closed-loop episodes.
+- **A19.** A Check 1 plan-use replay lasts at most 32 action calls.
 
 ### Plan use
 
@@ -520,9 +520,18 @@ Every result above rests on these 28 assumptions; each is a design choice or a b
 - **A27.** Three held-out episodes, weighted equally, stand for the evaluation distribution.
 - **A28.** Square sizes are read from each part's plan read-out, as the distance between two neighbouring squares (Sol 0.05 m, Astra 0.025 m), and one robot step is 0.05 m.
 
+### Environment grounding
+
+- **A29.** For the practical Check 2 goal criterion, the original policy and the policy given the candidate's regenerated plan must both solve the same tested instance according to the native simulator. We hold the low-level controller, task and episode horizon fixed. Recovery and later replanning remain available. Different final cells are allowed. Equality of goal predicates on individual states and standalone plan execution are stronger claims. Check 2 additionally requires the mapped input root and one executed witness per abstract action. Unavailable execution evidence is unresolved, and the replay adds zero policy effort. [Method and KinDER example](trace-and-intervention-pipeline.md#6-check-2-tests-what-the-search-means-in-the-environment)
+- **Post-search choice under A29.** If search returns alternatives, the explanation can reuse the policy's own selector. Supply the regenerated alternatives at the search exit, keeping the observation, episode seed and policy history matched. Let the selector choose again and the original controller execute the resulting route. Record the chosen spot and the native task outcome separately. A matched choice in an unsuccessful episode still fails the paired task criterion. [Method and seeded counterfactual](trace-and-intervention-pipeline.md#6-check-2-tests-what-the-search-means-in-the-environment)
+
+- **Single-tree RRT under A29.** In planar configuration space, steering is one parameterized abstract action. One nonempty physical trajectory between the endpoints of an admitted, newly generated, nonzero edge witnesses it. The candidate supplies nearest-node selection and bounded steering. The policy supplies the sampler, collision and stopping checks, route readout and controller. Task success tests this composition on matched instances. [Method and verified example](trace-and-intervention-pipeline.md#single-tree-rrt)
+
+- **RRT-Connect under A29.** The candidate regenerates both trees under the frozen turn and steering rules. The opposite tree targets the admitted active tip. A joined route requires an accepted connection. Both halves use the same action schema, with a physical witness directed away from the start root or toward the goal-side root. The root comparison uses the start side fixed on development. The shared native task test and zero-cost accounting apply to the whole execution. [Assumptions and held-out controls](trace-and-intervention-pipeline.md#rrt-connect)
+
 ## Relation to the planning-explanations method
 
-The analyzer implements the method's first check (program consistency) with three extensions for stateful policies. The method's second check, environment consistency, is not built for KinDER yet.
+The analyzer implements the method's first check (program consistency) with three extensions for stateful policies. The second check tests each surviving explanation's input root, task goal and abstract actions against environment evidence. [Grounding method and examples](trace-and-intervention-pipeline.md#6-check-2-tests-what-the-search-means-in-the-environment)
 
 | Method's requirement | In this analyzer | Status |
 | --- | --- | --- |
@@ -534,7 +543,7 @@ The analyzer implements the method's first check (program consistency) with thre
 | Score = the largest valid explanation's mean of M | runs keep their M and the selection maximises development mean M. The method's per-call score is reported as prev\_planning\_score, with the start subtracted once per search. Because these policies plan once and follow the plan for many calls, a case the method leaves open, the headline splits it into planning rate and squares per searching decision | close |
 | A reactive baseline is itself an explanation (root plus one action leaf) | loops without an explanation count as zero only after the to-do-list test; no explicit baseline explanation | differs |
 | No valid explanation means “unestablished” | reported as unknown, with totals as lower bounds | matches |
-| Environment consistency: root = φ(s₀), one trajectory witness per abstract move (weak semantics), goal check | not built for KinDER yet | missing |
+| Environment consistency: root = φ(s₀), one trajectory witness per abstract move (weak semantics), goal check | Tests the actual input root, native task success in both same-controller executions, and one executed multi-step witness per action across runs of a frozen candidate | general checker, built-in planar grid and domain-supplied interpretations |
 | An agent proposes explanations | a grammar enumerates them and data fits their numbers; no language-model proposer | differs |
 
 ## Results so far
@@ -577,12 +586,12 @@ Re-run on 2026-11-13 with the current analyzer, all 68 versions that run give th
 
 ## Limitations and open problems
 
-The main gaps are the missing environment check, search styles outside the grid family, and the few searches the analyzer still cannot see. The next steps, in order:
+The main gaps are coverage of other physical groundings, search styles outside the supported families, and the searches the analyzer still cannot see. Remaining work includes the following.
 
 1. **Review the results** for anything odd, such as how straight-shot plans and the probe budget shape Astra's range.
 2. **Invisible searches: mostly closed (2026-11-12 and 13).** `for` loops and recursion are now parts. Library graph searches, wavefronts, `for` loops over a growing list and random samplers that grow a hidden tree are reported as unknown. Time-limited planners run on a simulated clock. A static census of the 1,103 cached KinDER policies found 202 with a worklist loop or a library search, and all 202 are now inside a part. Two kinds still read as zero: a recursive search that never backs up (below), and a deterministic search that keeps its to-do list in a large numpy array or a `self` attribute.
 3. **Tie peeking.** For heaps whose stored numbers cannot be fitted, the copy reads the next snapshot to break priority ties, which the method forbids.
-4. **The environment check.** Root = φ(s₀), one trajectory witness per abstract move, and a goal check, for KinDER.
+4. **The environment check.** Extend the automatic proposal of physical projections and action models to further search families.
 5. **Search styles outside the grammar.** These include sampling-based planners (about 15 of the 41 policies use RRT), obstacle sets, and grids over (x, y, angle). RRT and RRT-Connect with trees in Python lists, dicts, preallocated numpy arrays or the policy's helper objects, over points of any size, with box, round or grouped step limits, cut steps kept or not, trees grown before the loop, and targets overwritten within the pass, are now explained (see Sampling trees): all four Astra RRT policies (seeds 24, 42, 424 and 222) and ten ClutteredStorage2D and ClutteredRetrieval2D planners. Samplers that keep their tree on the policy object itself are flagged unknown, so their totals are withheld rather than zero. The remaining gaps are listed at the end of that section.
 6. **Evaluation episodes.** The held-out set has one episode per count (3, 15 and 20 obstacles). One of them, (20, 102), was run by Astra seeds 444 and 222 while they developed their policies. Planned layout:
    - Practice: (1, 0), (3, 1), (5, 2) and (10, 3), so every design count is covered.

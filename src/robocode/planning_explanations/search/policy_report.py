@@ -5,6 +5,7 @@
 
 import html
 import json
+from collections import Counter
 from dataclasses import asdict
 from pathlib import Path
 
@@ -156,9 +157,9 @@ RULES = (
     "A sampling-tree (RRT) part counts M = the nodes it added to its trees (roots "
     "excluded) in place of squares, with no floor area; its explanation predicts "
     "every node added from the target each pass drew and whether the policy's own "
-    "collision check let the node in, both read from the run. RRT runs get no "
-    "paired edits yet, and plans are not yet read out of RRT trees, so a plan "
-    "stored in a call that ran one has unresolved provenance."
+    "collision check let the node in, both read from the run. Eligible RRT runs "
+    "receive paired node moves. Stored plans can be checked against the edited "
+    "tree path. Check 2 requires a physical action model and an executable output."
 )
 
 SAMPLING_NOTE = (
@@ -369,6 +370,123 @@ def _spec_row(site: str, part: dict, identifier: str | None) -> list:
     ]
 
 
+def _grounding_example(example: dict) -> str:
+    """One local observation to interpret the phase counts."""
+    if not example:
+        return "No physical check recorded"
+    reason = example.get("reason")
+    case = example["case"]
+    prefix = f"Case ({case[0]}, {case[1]}), call {example['call']}. "
+    execution = example.get("task_execution", {})
+    if "candidate" in execution:
+
+        def outcome(arm: str) -> str:
+            trial = execution[arm]
+            return f"{'solved' if trial['solved'] else 'unsolved'} at step {trial['steps']}"
+
+        prefix += (
+            f"Original policy {outcome('ordinary')}. Candidate with the same "
+            f"controller {outcome('candidate')}. "
+        )
+        if tree := execution.get("rrt"):
+            prefix += f"The regenerated RRT accepted {tree['added']} of {tree['proposals']} proposals. "
+            if meeting := tree.get("meeting"):
+                a, b = tree["added_by_tree"]
+                prefix += (
+                    f"The two trees added {a} and {b} nodes and met at "
+                    f"({', '.join(format(v, '.4g') for v in meeting['point'])}). "
+                )
+        if choice := execution.get("selection"):
+            cell = tuple(choice["candidate_endpoint"])
+            prefix += (
+                f"Both selected the same waypoint in cell {cell}. "
+                if choice["same_waypoint"]
+                else f"The policy chose a different waypoint from the regenerated result, in cell {cell}. "
+            )
+    if reason == "root_mismatch":
+        root = example["root"]
+        return (
+            f"{prefix}Input maps to {root['mapped']}. Search root {root['expected']}."
+        )
+    if reason == "witness_budget":
+        return f"{prefix}Actions still missing on this invocation {example['missing_actions']}."
+    if reason == "task_not_solved":
+        return prefix + "Paired task-success check failed."
+    if reason == "selection_readout_unavailable":
+        return prefix + "Could not identify a route chosen from this search result."
+    if reason == "rrt_proposal_unavailable":
+        return (
+            prefix
+            + "Could not bind the parent and steering calculation on development."
+        )
+    if reason == "rrt_route_unavailable":
+        return prefix + "Could not identify a unique controller route from this tree."
+    if reason == "rrt_connection_unavailable":
+        return (
+            prefix
+            + "The two trees did not meet, so this call supplied no joined route."
+        )
+    if reason == "rrt_start_tree_unavailable":
+        return (
+            prefix
+            + "Development did not identify which tree starts at the physical input."
+        )
+    if reason:
+        return prefix + reason.replace("_", " ").capitalize() + "."
+    return prefix + "Root matched and all actions have witnesses."
+
+
+def _selection_rows(bank, program, validation) -> list[list]:
+    """Count local verdicts so a hard instance does not hide a successful replay."""
+    rows = []
+    phases = (
+        ("Development", bank.audit.get("development", ())),
+        ("Held out", validation["episodes"]),
+    )
+    for phase, episodes in phases:
+        for episode in episodes:
+            by_site: dict = {}
+            for run in episode.get("grounding_runs", episode.get("runs", ())):
+                site = run["site"]
+                part = bank.parts.get(site, {})
+                selected = part.get("selected")
+                result = (
+                    run["evidence"].get(selected)
+                    if "evidence" in run
+                    else run["explanations"].get(selected, {}).get("environment")
+                )
+                if result:
+                    by_site.setdefault(site, []).append(result)
+            for site, results in by_site.items():
+                choices = [
+                    r["task_execution"]["selection"]
+                    for r in results
+                    if "selection" in r.get("task_execution", {})
+                ]
+                if not choices and not bank.parts[site]["grounding"].get(
+                    "post_search_outputs"
+                ):
+                    continue
+                count = Counter(r["status"] for r in results)
+                rows.append(
+                    [
+                        phase,
+                        tuple(episode["case"]),
+                        program.sites[site]["function"],
+                        count["supported"],
+                        count["rejected"],
+                        count["unresolved"],
+                        (
+                            f"{sum(c['same_waypoint'] for c in choices)} of {len(choices)}"
+                            if choices
+                            else "—"
+                        ),
+                        tuple(choices[0]["candidate_endpoint"]) if choices else "—",
+                    ]
+                )
+    return rows
+
+
 def save_policy_report(
     directory: Path,
     name: str,
@@ -387,6 +505,66 @@ def save_policy_report(
         )
     finding = _finding(bank, validation)
     summary = validation["summary"]
+    grounding = validation.get("grounding_validation", {})
+    finding_heading = "Check 1 finding" if grounding else "Finding"
+    grounding_headers = [
+        "Search site",
+        "Phase",
+        "Runs",
+        "Passing Check 1",
+        "Passing Check 2",
+        "Passing both through this phase",
+        "Joint rejected",
+        "Joint unresolved",
+        "Example from this phase",
+    ]
+    grounding_rows = []
+    for site, held_out in grounding.items():
+        development = bank.parts[site]["grounding"]["development"]
+        for phase, results in (("Development", development), ("Held out", held_out)):
+            grounding_rows.append(
+                [
+                    f"{program.sites[site]['function']} ({site})",
+                    phase,
+                    results["runs"],
+                    results["check1_supported"],
+                    results["check2_supported"],
+                    results["combined_supported"],
+                    *(
+                        sum(
+                            c["combined"] == verdict
+                            for c in results["candidates"].values()
+                        )
+                        for verdict in ("rejected", "unresolved")
+                    ),
+                    _grounding_example(results.get("example", {})),
+                ]
+            )
+    grounding_note = (
+        "The Runs column counts loop invocations. Passing Check 1 and Passing Check 2 count candidate "
+        "explanations using only evidence from the named phase. The joint count "
+        "pools one executed witness per abstract action across runs of each frozen candidate. "
+        "Each tested root must match the input. The original policy and the candidate plan "
+        "must both solve the instance with the same downstream controller and the environment's "
+        "native success test. Final states can differ. A failure in a completed pair "
+        "persists. Missing executions are unresolved. Check 2 adds zero policy effort."
+    )
+    choice_headers = [
+        "Phase",
+        "Case (obstacles, seed)",
+        "Function",
+        "Passed",
+        "Failed",
+        "Unresolved",
+        "Same spot in completed replays",
+        "First replayed spot (cell)",
+    ]
+    choice_rows = _selection_rows(bank, program, validation)
+    choice_note = (
+        "Each count is one invocation of the preselected explanation. The policy chooses a "
+        "spot after receiving the regenerated search result. Matching the spot and completing "
+        "the environment task are recorded separately."
+    )
     part_rows = []
     for site, part in sorted(bank.parts.items(), key=lambda i: site_order(i[0])):
         info = program.sites[site]
@@ -634,7 +812,7 @@ def save_policy_report(
         "",
         f"Known fixture label: {fixture_truth or 'not supplied'} (never given to the analyzer).",
         "",
-        f"**Finding: {finding_text(finding)}.**",
+        f"**{finding_heading}** {finding_text(finding)}.",
         "",
         f"Validation episodes (obstacles, seed): {episodes}, uniform weights. "
         f"Frozen bank `{bank.fingerprint[:16]}` was written before any of them ran.",
@@ -648,6 +826,30 @@ def save_policy_report(
         "",
         *markdown(part_headers, part_rows),
         "",
+        *(
+            [
+                "## Environment grounding",
+                "",
+                grounding_note,
+                "",
+                *markdown(grounding_headers, grounding_rows),
+                "",
+            ]
+            if grounding_rows
+            else []
+        ),
+        *(
+            [
+                "### Spot selection by episode",
+                "",
+                choice_note,
+                "",
+                *markdown(choice_headers, choice_rows),
+                "",
+            ]
+            if choice_rows
+            else []
+        ),
         "## Preselected explanations",
         "",
         *markdown(spec_headers, spec_rows),
@@ -700,7 +902,7 @@ def save_policy_report(
     (directory / "report.md").write_text("\n".join(lines), encoding="utf-8")
     body = [
         f"<h1>Search explanations of a stateful policy: {html.escape(name)}</h1>",
-        f"<p><b>Finding: {html.escape(finding_text(finding))}.</b></p>",
+        f"<p><b>{finding_heading}</b> {html.escape(finding_text(finding))}.</p>",
         f"<p>Known fixture label: {html.escape(fixture_truth or 'not supplied')}. "
         "It comes from construction and is never given to the analyzer.</p>",
         f"<p>Validation episodes (obstacles, seed): {html.escape(episodes)}. The frozen bank "
@@ -712,9 +914,28 @@ def save_policy_report(
         "call; a <b>run</b> is one execution of it. "
         "A run's inputs are read at its first loop checkpoint; every later iteration is predicted "
         "by the abstract engine and compared. The transition model is the policy's own free-cell "
-        "predicate, accepted as given and not checked against the simulator.</p>",
+        "predicate. Check 2 compares the candidate’s physical interpretation with the task goal and executed simulator trajectories.</p>",
         "<h2>Parts</h2>",
         _table(part_headers, part_rows),
+        *(
+            [
+                "<h2>Environment grounding</h2>",
+                f"<p>{grounding_note}</p>",
+                _table(grounding_headers, grounding_rows),
+                _details("Candidate verdicts and action coverage", grounding),
+            ]
+            if grounding_rows
+            else []
+        ),
+        *(
+            [
+                "<h3>Spot selection by episode</h3>",
+                f"<p>{choice_note}</p>",
+                _table(choice_headers, choice_rows),
+            ]
+            if choice_rows
+            else []
+        ),
         "<h2>Preselected explanations</h2>",
         _table(spec_headers, spec_rows),
         (
@@ -810,6 +1031,7 @@ def save_policy_report(
         "fixture_ground_truth": fixture_truth,
         "finding": finding,
         "complete": summary["complete"],
+        **({"grounding_validation": grounding} if grounding else {}),
         "units": summary.get("units", []),
         "solved": f"{summary['solved']}/{summary['episodes']}",
         **{
