@@ -1,28 +1,47 @@
 """Sampling-tree searches (RRT, RRT-Connect): small examples of what is explained.
 
-Two kinds of examples:
+The suite includes:
 - hand-made runs of a few loop passes with round numbers, checked by the replay
   engine directly (one tree and two trees, plus runs that break the rules);
 - three tiny disc-world policies analyzed end to end: an RRT planned once, an
   RRT-Connect planned once, and a tree that grows from a random node instead of
-  the nearest one (a sampling planner outside the family: unknown, never zero).
+  the nearest one (a sampling planner outside the family: unknown, never zero);
+- physical action witnesses and paired task executions in DiscWorld, a four-axis
+  test world, and KinDER Motion2D.
 """
 
+import importlib.util
 import math
 import random
+import re
 import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from textwrap import dedent
 
 import numpy as np
+import yaml
 
 from robocode.planning_explanations.search.policy_discovery import (
     discover_policy,
     load_policy_bank,
     validate_policy,
 )
-from robocode.planning_explanations.search.policy_domains import DiscWorld
+from robocode.planning_explanations.search.policy_domains import DiscWorld, KinderDomain
+from robocode.planning_explanations.search.policy_fixtures import (
+    RRT_CONNECT,
+    RRT_ONCE,
+    RRT_POLICY_BASE,
+)
+from robocode.planning_explanations.search.policy_grounding import (
+    Trajectory,
+    check_environment,
+)
+from robocode.planning_explanations.search.policy_grounding_adapters import (
+    AffineGrid,
+    EpisodeGrounding,
+)
 from robocode.planning_explanations.search.policy_rrt import (
     RrtExplanation,
     RrtMapping,
@@ -36,6 +55,15 @@ from robocode.planning_explanations.search.policy_rrt import (
     rrt_bindings,
     rrt_proposals,
 )
+from robocode.planning_explanations.search.policy_rrt_grounding import (
+    ConfigurationChart,
+    ConnectBinding,
+    RrtOutput,
+    RrtTrial,
+    find_proposal,
+    rrt_model,
+    witness_waypoints,
+)
 from robocode.planning_explanations.search.policy_rrt_plans import (
     TREE_READOUT,
     on_tree_path,
@@ -47,7 +75,9 @@ from robocode.planning_explanations.search.policy_runner import (
     SearchEdit,
     Session,
     apply_edit,
+    run_episode,
 )
+from robocode.planning_explanations.search.policy_task_execution import paired_rollout
 from robocode.planning_explanations.search.selectors import path_steps
 
 
@@ -663,114 +693,11 @@ class FittingTest(unittest.TestCase):
 
 # --------------------------------------------------- disc-world policies ---
 
-_TOP = '''
-import math
-import random
-
-
-class GeneratedApproach:
-    def __init__(self, action_space, observation_space, primitives):
-        self.path = []
-        self.goal = None
-        self.rng = random.Random(0)
-
-    def _free(self, p, obstacles):
-        if not (0.06 <= p[0] <= 2.44 and 0.06 <= p[1] <= 2.44):
-            return False
-        return all(math.dist(p, (ox, oy)) > r + 0.09 for ox, oy, r in obstacles)
-
-    def _edge(self, a, b, obstacles):
-        n = max(1, math.ceil(math.dist(a, b) / 0.02))
-        return all(
-            self._free((a[0] + (b[0] - a[0]) * k / n, a[1] + (b[1] - a[1]) * k / n), obstacles)
-            for k in range(1, n + 1)
-        )
-
-    def _toward(self, nodes, q):
-        """The node nearest q, and a step of at most 0.1 from it toward q."""
-        i = min(range(len(nodes)), key=lambda k: math.dist(nodes[k], q))
-        near = nodes[i]
-        d = math.dist(near, q)
-        s = min(1.0, 0.1 / d) if d > 0 else 1.0
-        return i, (near[0] + (q[0] - near[0]) * s, near[1] + (q[1] - near[1]) * s), s == 1.0
-
-    def get_action(self, state):
-        x, y = state["robot"]
-        while self.path and math.dist(self.path[0], (x, y)) < 0.02:
-            self.path.pop(0)
-        target = self.path[0] if self.path else self.goal
-        return (
-            max(-0.035, min(0.035, target[0] - x)),
-            max(-0.035, min(0.035, target[1] - y)),
-        )
-'''
-
-# An RRT toward the goal (10% of targets are the goal), planned once at reset.
-RRT_ONCE = _TOP + """
-    def _rrt(self, start, goal, obstacles):
-        nodes, parent = [start], [-1]
-        for _ in range(3000):
-            q = goal if self.rng.random() < 0.1 else (
-                self.rng.uniform(0, 2.5), self.rng.uniform(0, 2.5))
-            i, new, _ = self._toward(nodes, q)
-            if not self._edge(nodes[i], new, obstacles):
-                continue
-            nodes.append(new)
-            parent.append(i)
-            if math.dist(new, goal) < 0.1 and self._edge(new, goal, obstacles):
-                break
-        path, k = [goal], len(nodes) - 1
-        while k >= 0:
-            path.append(nodes[k])
-            k = parent[k]
-        return path[::-1]
-
-    def reset(self, state, info):
-        self.goal = tuple(state["goal"])
-        self.path = self._rrt(tuple(state["robot"]), self.goal, state["obstacles"])
-"""
-
-# RRT-Connect: trees from the robot and from the goal swap roles every pass.
-RRT_CONNECT = _TOP + """
-    def _connect(self, start, goal, obstacles):
-        trees = [([start], [-1]), ([goal], [-1])]
-        for turn in range(2000):
-            a, b = trees[turn % 2], trees[1 - turn % 2]
-            q = (self.rng.uniform(0, 2.5), self.rng.uniform(0, 2.5))
-            i, new, _ = self._toward(a[0], q)
-            if not self._edge(a[0][i], new, obstacles):
-                continue
-            a[0].append(new)
-            a[1].append(i)
-            for _ in range(50):
-                j, step, reached = self._toward(b[0], new)
-                if not self._edge(b[0][j], step, obstacles):
-                    break
-                b[0].append(step)
-                b[1].append(j)
-                if reached:
-                    return self._join(trees)
-        return []
-
-    def _join(self, trees):
-        halves = []
-        for nodes, parent in trees:
-            k, half = len(nodes) - 1, []
-            while k >= 0:
-                half.append(nodes[k])
-                k = parent[k]
-            halves.append(half)
-        return halves[0][::-1] + halves[1][1:]
-
-    def reset(self, state, info):
-        self.goal = tuple(state["goal"])
-        self.path = self._connect(tuple(state["robot"]), self.goal, state["obstacles"])
-"""
-
 # RRT-Connect again, kept in preallocated numpy arrays with counters of rows in
 # use, and the tree variables swapped after every pass (`a, b = b, a`).
 ARRAY_CONNECT = (
-    _TOP.replace("import random\n", "import random\n\nimport numpy as np\n") + """
+    RRT_POLICY_BASE.replace("import random\n", "import random\n\nimport numpy as np\n")
+    + """
     def _connect(self, start, goal, obstacles):
         cap = 2000
         a, b = np.zeros((cap, 2)), np.zeros((cap, 2))
@@ -860,7 +787,7 @@ PREGROWN_RRT = RRT_ONCE.replace(
 # (0.1 m of travel or 0.5 rad of turn, whichever binds), and a sampled target
 # overwritten by the new node before the next checkpoint.
 OBJECT_CONNECT = (
-    _TOP.replace(
+    RRT_POLICY_BASE.replace(
         "class GeneratedApproach:",
         """import numpy as np
 
@@ -961,14 +888,622 @@ def analyze(source: str):
         path = Path(folder) / "frozen.json"
         bank.save(path)
         reloaded = load_policy_bank(path)
-    assert reloaded.parts == bank.parts
-    return program, bank, validate_policy(program, domain, reloaded)
+    fingerprint = bank.fingerprint
+    assert reloaded.fingerprint == fingerprint
+    validation = validate_policy(program, domain, reloaded)
+    assert reloaded.fingerprint == fingerprint
+    return program, bank, validation
 
 
 def tree_part(program, bank, text: str):
     """The part whose first line contains `text`."""
     (site,) = [s for s, i in program.sites.items() if text in i["source"]]
     return site, bank.parts[site], bank.audit["parts"][site]
+
+
+class SingleTreeGroundingTest(unittest.TestCase):
+    """Physical meaning and replay of the same independently fitted tree rule."""
+
+    def test_reflected_coordinates_pass_check_one_and_fail_the_native_task(self):
+        """Isolate the single tree's physical interpretation by reflecting its route."""
+        domain, program = DiscWorld(), PolicyProgram(RRT_ONCE)
+        site = next(
+            s for s, info in program.sites.items() if "range(3000)" in info["source"]
+        )
+        # This seed gives the same start with different obstacle counts. Reflecting
+        # about its x coordinate deliberately preserves the root but reverses motion.
+        start = domain.reset((1, 100))[0]["robot"]
+        rule = {
+            "kind": "planar-rrt",
+            "origin": [2 * start[0], 0],
+            "axes": [[-1, 0], [0, 1]],
+        }
+        bank = discover_policy(
+            program, domain, ((1, 100),), ((3, 100),), groundings={site: rule}
+        )
+        summary = validate_policy(program, domain, bank)["grounding_validation"][site]
+        (verdict,) = summary["candidates"].values()
+        self.assertEqual(
+            (verdict["check1"], verdict["check2"]), ("supported", "rejected")
+        )
+        record = summary["example"]
+        self.assertEqual(record["root"]["expected"], record["root"]["mapped"])
+        self.assertEqual(record["reason"], "task_not_solved")
+        replay = record["task_execution"]
+        self.assertEqual(replay["substitutions"], 1)
+        self.assertTrue(replay["ordinary"]["solved"])
+        self.assertFalse(replay["candidate"]["solved"])
+        self.assertEqual(replay["candidate"]["steps"], domain.max_steps((3, 100)))
+        self.assertLess(replay["replacement"][-1][0], 0)
+
+    def test_steering_limit_changes_the_regenerated_tree_at_the_same_seed(self):
+        """Two step limits give different routes even with the random stream fixed."""
+        program, domain, case = PolicyProgram(RRT_ONCE), DiscWorld(), (3, 100)
+        site = next(
+            s for s, info in program.sites.items() if "range(3000)" in info["source"]
+        )
+        mapping = replace(ONE_TREE.mapping, site=site)
+        state, _ = domain.reset(case)
+        start = tuple(state["robot"])
+        ordinary = (
+            run_episode(program, domain, case, capture=False)
+            .calls[0]
+            .plans_after["path"]
+        )
+        chart = AffineGrid((0, 0), ((1, 0), (0, 1)))
+        # Only the fitted 0.1 rule is a Check 1 survivor. Substitute a second
+        # limit here to check the candidate driver independently of discovery.
+        results = []
+        for cap in (0.1, 0.2):
+            explanation = RrtExplanation(
+                replace(ONE_TREE.spec, caps=(cap, cap)), mapping
+            )
+            proposal = find_proposal(program, explanation)
+            self.assertIsNotNone(proposal)
+            output = RrtOutput("path", explanation, proposal, (start,), (-1,), chart)
+            regenerated = []
+            replay = paired_rollout(
+                program,
+                domain,
+                case,
+                (0, site, 0),
+                output,
+                ordinary,
+                state,
+                [],
+                EpisodeGrounding(domain).measure,
+                on_rrt_replay=regenerated.append,
+            )
+            self.assertEqual(len(regenerated), 1)
+            tree = regenerated[0][0]
+            displacement = tree.points[0][1] - start
+            self.assertAlmostEqual(np.linalg.norm(displacement), cap)
+            results.append((replay, displacement / cap))
+        fitted, first = results[0]
+        larger, second = results[1]
+        np.testing.assert_allclose(first, second)
+        np.testing.assert_allclose(fitted["replacement"], ordinary)
+        self.assertNotEqual(fitted["replacement"], larger["replacement"])
+        self.assertNotEqual(fitted["rrt"]["proposals"], larger["rrt"]["proposals"])
+        self.assertNotEqual(fitted["rrt"]["blocked"], larger["rrt"]["blocked"])
+
+    def test_witness_excludes_pregrown_and_zero_length_edges(self):
+        """Only a nonempty move along a newly admitted edge can certify steering."""
+        domain, case = DiscWorld(), (0, 0)
+        state, _ = domain.reset(case)
+        root = np.asarray(state["robot"])
+        parent = root + (0, 0.07)
+        child = parent + (0.09, 0)
+        tree = RrtReplay(ONE_TREE.spec, [[root, parent]], [[-1, 0]])
+        tree.add(0, parent, 1)
+        chart = AffineGrid((0, 0), ((1, 0), (0, 1)))
+        trials = EpisodeGrounding(domain)
+        entry = trials.measure(state)
+        controls = [(0, 0), (0, 0.035), (0, 0.035)]
+        path = Trajectory(
+            [entry, *(trials.measure(domain.step(u)[0]) for u in controls)], controls
+        )
+        complete = {"ordinary": {"solved": True}, "candidate": {"solved": True}}
+
+        def check(model, trajectory):
+            return check_environment(model, entry, [trajectory], complete)
+
+        self.assertEqual(
+            check(rrt_model(tree, chart, executed=True), path)["reason"],
+            "witness_budget",
+        )
+        tree.add(0, child, 1)
+        model = rrt_model(tree, chart, executed=True)
+        route = witness_waypoints(tree, chart)
+        # pylint: disable-next=protected-access
+        probe = trials._approach_edge(model, route, case, 0)
+        result = check(model, probe)
+        self.assertEqual(result["status"], "supported", result)
+        self.assertEqual(len(result["witnesses"]), 1)
+        certificate = result["witnesses"][0]
+        np.testing.assert_allclose(certificate["abstract_endpoints"], [parent, child])
+        self.assertGreater(len(certificate["controls"]), 1)
+        self.assertEqual(
+            check(rrt_model(tree, chart, executed=False), probe)["reason"],
+            "witness_budget",
+        )
+
+    def test_proposal_binding_preserves_other_logic_and_refuses_escaping_values(self):
+        """Only an isolated numerical calculation may be substituted."""
+        source = RRT_ONCE.replace(
+            "i, new, _ = self._toward(nodes, q)",
+            "stamp = self.rng.random()\n"
+            "            i, new, arrived = self._toward(nodes, q)",
+        )
+        writes_flag = source.replace(
+            "nodes.append(new)", "self.flag = arrived\n            nodes.append(new)"
+        )
+        hidden_draw = source.replace(
+            "near = nodes[i]", "self.rng.random()\n        near = nodes[i]"
+        )
+        for code, available in (
+            (source, True),
+            (writes_flag, False),
+            (hidden_draw, False),
+        ):
+            program = PolicyProgram(code)
+            site = next(
+                s
+                for s, info in program.sites.items()
+                if "range(3000)" in info["source"]
+            )
+            explanation = replace(
+                ONE_TREE, mapping=replace(ONE_TREE.mapping, site=site)
+            )
+            binding = find_proposal(program, explanation)
+            self.assertEqual(binding is not None, available)
+            if available:
+                # The unrelated random draw remains in the sampler prefix.
+                self.assertEqual((binding.first, binding.stop), (2, 3))
+
+    def test_renamed_inline_proposal_in_a_helper_with_a_delayed_planning_call(self):
+        """Source and cache bindings also work in an imported helper after reset."""
+        # The planning site lives in another module. The sampler, cache and both
+        # tree tables have different names, and the robot moves before planning.
+        method = RRT_ONCE[
+            RRT_ONCE.index("    def _rrt(") : RRT_ONCE.index("    def reset(")
+        ]
+        method = method.replace(
+            "i, new, _ = self._toward(nodes, q)",
+            """i = min(range(len(nodes)), key=lambda j: math.dist(nodes[j], q))
+            p = nodes[i]
+            scale = max(1.0, math.dist(q, p) / 0.1)
+            new = tuple(v + (t - v) / scale for v, t in zip(p, q))""",
+        )
+        names = {"nodes": "vertices", "parent": "links", "q": "sample"}
+        helper = "import math\n" + re.sub(
+            r"\b(nodes|parent|q)\b", lambda m: names[m[0]], dedent(method)
+        )
+        source = "import planner\n" + RRT_POLICY_BASE.replace(
+            "self.path", "self.waypoints"
+        )
+        source = source.replace(
+            "def get_action(self, state):",
+            """def get_action(self, state):
+        if self.calls == 0:
+            self.calls += 1
+            return (0.01, 0.0)
+        if self.calls == 1:
+            self.calls += 1
+            self.waypoints = planner._rrt(
+                self, tuple(state["robot"]), self.goal, state["obstacles"]
+            )""",
+        )
+        source += """
+    def reset(self, state, info):
+        self.calls = 0
+        self.goal = tuple(state["goal"])
+"""
+        program, domain = (
+            PolicyProgram(source, modules={"planner": helper}),
+            DiscWorld(),
+        )
+        site = next(
+            s for s, info in program.sites.items() if "range(3000)" in info["source"]
+        )
+        bank = discover_policy(program, domain, ((1, 0),), ((3, 100),))
+        result = validate_policy(program, domain, bank)["grounding_validation"][site]
+        self.assertEqual(result["combined_supported"], 1, result["example"])
+        replay = result["example"]["task_execution"]
+        self.assertEqual(replay["controller_output"], "waypoints")
+        self.assertEqual(replay["prefix_steps"], 1)
+
+    def test_unbound_route_is_unresolved_even_when_the_policy_solves(self):
+        """Native success alone gives no credit to an unbound route."""
+        source = RRT_ONCE.replace("self.path = self._rrt", "self._rrt")
+        program, domain = PolicyProgram(source), DiscWorld()
+        bank = discover_policy(program, domain, ((0, 0),), ((0, 100),))
+        result = validate_policy(program, domain, bank)
+        self.assertTrue(result["episodes"][0]["solved"])
+        (summary,) = result["grounding_validation"].values()
+        self.assertEqual(summary["check1_supported"], 1)
+        self.assertEqual(summary["example"]["status"], "unresolved")
+        self.assertEqual(summary["example"]["reason"], "rrt_route_unavailable")
+
+
+class ConnectGroundingTest(unittest.TestCase):
+    """Physical and counterfactual tests of the independently grown pair of trees."""
+
+    @unittest.skipUnless(importlib.util.find_spec("kinder"), "KinDER is not installed")
+    def test_motion2d_controller_and_native_goal(self):
+        """Run the KinDER episode and reproduce its edge witness from reset."""
+        root = Path(__file__).resolve().parents[2]
+        program = PolicyProgram(
+            (root / "examples/planningness/motion2d_connect.py").read_text()
+        )
+        config = yaml.safe_load(
+            (
+                root / "experiments/conf/environment/motion2d_generalized.yaml"
+            ).read_text()
+        )
+        domain = KinderDomain(config)
+        case = (0, 100)
+        bank = discover_policy(program, domain, ((0, 0), (0, 1)), (case,))
+        site = next(
+            s
+            for s, info in program.sites.items()
+            if "for turn in range" in info["source"]
+        )
+        validation = validate_policy(program, domain, bank)
+        self.assertEqual(
+            validation["grounding_validation"][site]["combined_supported"], 1
+        )
+        self.assertEqual(len(validation["episodes"]), 1)
+        episode = validation["episodes"][0]
+        (run,) = (r for r in episode["runs"] if r["site"] == site)
+        (candidate,) = run["explanations"].values()
+        result = candidate["environment"]
+        replay = result["task_execution"]
+        self.assertEqual(replay["ordinary"]["steps"], 72)
+        self.assertEqual(replay["candidate"]["steps"], 72)
+        self.assertTrue(replay["ordinary"]["solved"] and replay["candidate"]["solved"])
+        (witness,) = result["witnesses"]
+        first, last = witness["interval"]
+        trajectory = next(
+            t
+            for t in episode["environment_trials"]["trajectories"]
+            if t["source"] == witness["trajectory"]
+        )
+        state, _ = domain.reset(case)
+        positions = [domain.robot_xy(state)]
+        for action in trajectory["controls"][:last]:
+            state, _, _ = domain.step(action)
+            positions.append(domain.robot_xy(state))
+        np.testing.assert_allclose(
+            [positions[first], positions[last]],
+            witness["abstract_endpoints"],
+            atol=1e-9,
+            rtol=0,
+        )
+
+    def test_declared_four_coordinate_domain_runs_the_same_check(self):
+        """All four physical coordinates participate in the check."""
+
+        class FourAxisWorld(DiscWorld):
+            """Two independent slider axes accompany the moving base."""
+
+            def reset(self, case):
+                _, info = super().reset(case)
+                self.state["robot"].extend((0.1, 0.2))
+                self.state["goal"].extend((0.4, 0.6))
+                return self.copy_state(self.state), info
+
+            @staticmethod
+            def grounding_observation(state):
+                """Read the base and both slider positions."""
+                return tuple(state["robot"])
+
+            def step(self, action):
+                point = [
+                    x + max(-0.035, min(0.035, u))
+                    for x, u in zip(self.state["robot"], action, strict=True)
+                ]
+                if self._free(*point[:2]):
+                    self.state["robot"] = point
+                return self.copy_state(self.state), self.task_goal(self.state), False
+
+            @staticmethod
+            def witness_proposals(_case, _interpretations):
+                return ()
+
+        source = RRT_CONNECT.replace(
+            "(self.rng.uniform(0, 2.5), self.rng.uniform(0, 2.5))",
+            "tuple(self.rng.uniform(0, 2.5) for _ in range(4))",
+        ).replace(
+            "(near[0] + (q[0] - near[0]) * s, near[1] + (q[1] - near[1]) * s)",
+            "tuple(a + (b - a) * s for a, b in zip(near, q))",
+        )
+        first, last = source.index("        x, y = "), source.index("    def _connect")
+        source = (
+            source[:first]
+            + (
+                '        q = state["robot"]\n'
+                "        while self.path and math.dist(self.path[0], q) < 0.02:\n"
+                "            self.path.pop(0)\n"
+                "        target = self.path[0] if self.path else self.goal\n"
+                "        return tuple(b - a for a, b in zip(q, target))\n\n"
+            )
+            + source[last:]
+        )
+        program, domain = PolicyProgram(source), FourAxisWorld()
+        site = next(
+            s for s, i in program.sites.items() if "for turn in range" in i["source"]
+        )
+        rule = {"kind": "configuration-rrt", "dimensions": 4}
+        bank = discover_policy(
+            program, domain, ((1, 0), (3, 1)), ((3, 100),), groundings={site: rule}
+        )
+        before = bank.fingerprint
+        report = validate_policy(program, domain, bank)["grounding_validation"][site]
+        self.assertEqual(before, bank.fingerprint)
+        self.assertGreater(report["combined_supported"], 0, report["example"])
+        example = report["example"]
+        self.assertEqual(len(example["root"]["expected"]), 4)
+        replay = example["task_execution"]
+        self.assertEqual(len(replay["replacement"][-1]), 4)
+        self.assertTrue(replay["ordinary"]["solved"] and replay["candidate"]["solved"])
+
+        # The same physical task exposing only two axes cannot certify the full node.
+        class IncompleteObservation(FourAxisWorld):
+            """Expose just the base position of the four-axis system."""
+
+            grounding_observation = staticmethod(DiscWorld.robot_xy)
+
+        incomplete = validate_policy(program, IncompleteObservation(), bank)[
+            "grounding_validation"
+        ][site]
+        self.assertEqual(incomplete["check2_supported"], 0)
+        self.assertEqual(incomplete["example"]["status"], "unresolved")
+
+    def test_no_joined_route_keeps_check_two_unresolved(self):
+        """Blocking every passive extension on held-out data prevents a paired plan."""
+        source = RRT_CONNECT.replace("range(2000)", "range(60)").replace(
+            "if not self._edge(b[0][j], step, obstacles):",
+            "if len(obstacles) == 5 or not self._edge(b[0][j], step, obstacles):",
+        )
+        program, domain = PolicyProgram(source), DiscWorld()
+        site = next(
+            s for s, i in program.sites.items() if "for turn in range" in i["source"]
+        )
+        bank = discover_policy(program, domain, ((1, 0), (3, 1)), ((5, 101),))
+        summary = validate_policy(program, domain, bank)["grounding_validation"][site]
+        (result,) = summary["candidates"].values()
+        self.assertEqual(
+            (result["check1"], result["check2"]), ("supported", "unresolved")
+        )
+        self.assertEqual(summary["example"]["reason"], "rrt_connection_unavailable")
+
+    def test_renamed_steering_and_start_in_the_second_tree(self):
+        """Bind both argument orders and freeze the second tree as the physical start."""
+        # Swap physical roles and reverse the returned chain for the same controller.
+        source = RRT_CONNECT.replace(
+            "([start], [-1]), ([goal], [-1])", "([goal], [-1]), ([start], [-1])"
+        )
+        source = source.replace(
+            "return self._join(trees)", "return self._join(trees)[::-1]"
+        )
+        source = (
+            source.replace("_toward(self, nodes, q)", "advance(self, q, nodes)")
+            .replace("self._toward(a[0], q)", "self.advance(q, a[0])")
+            .replace("self._toward(b[0], new)", "self.advance(new, b[0])")
+            .replace(
+                "for _ in range(50):",
+                "attempts = 0\n            while attempts < 50:\n"
+                "                attempts += 1",
+            )
+        )
+        program, domain = PolicyProgram(source), DiscWorld()
+        site = next(
+            s for s, i in program.sites.items() if "for turn in range" in i["source"]
+        )
+        bank = discover_policy(program, domain, ((1, 0), (3, 1)), ((5, 101),))
+        report = validate_policy(program, domain, bank)["grounding_validation"][site]
+        self.assertGreater(report["combined_supported"], 0, report["example"])
+        self.assertEqual(report["example"]["task_execution"]["rrt"]["start_tree"], 1)
+        self.assertEqual(
+            set(bank.parts[site]["grounding"]["start_trees"].values()), {1}
+        )
+
+        # A helper which also advances the RNG must stay live on ordinary executions.
+        unsafe = source.replace(
+            "near = nodes[i]", "self.rng.random()\n        near = nodes[i]"
+        )
+        changed = PolicyProgram(unsafe)
+        changed_site = next(
+            s for s, i in changed.sites.items() if "for turn in range" in i["source"]
+        )
+        e = bank.parts[site]["explanations"][0]
+        self.assertIsNone(
+            find_proposal(
+                changed, replace(e, mapping=replace(e.mapping, site=changed_site))
+            )
+        )
+
+    def test_reflected_route_changes_the_native_verdict(self):
+        """A wrong coordinate map preserves the connection and defeats task success."""
+        program, domain = PolicyProgram(RRT_CONNECT), DiscWorld()
+        site = next(
+            s for s, i in program.sites.items() if "for turn in range" in i["source"]
+        )
+        x = domain.reset((1, 100))[0]["robot"][0]
+        rule = {"kind": "planar-rrt", "origin": [2 * x, 0], "axes": [[-1, 0], [0, 1]]}
+        bank = discover_policy(
+            program, domain, ((1, 100), (4, 100)), ((3, 100),), groundings={site: rule}
+        )
+        summary = validate_policy(program, domain, bank)["grounding_validation"][site]
+        (result,) = summary["candidates"].values()
+        self.assertEqual(
+            (result["check1"], result["check2"]), ("supported", "rejected")
+        )
+        record = summary["example"]
+        self.assertEqual(record["root"]["mapped"], record["root"]["expected"])
+        self.assertEqual(record["reason"], "task_not_solved")
+        replay = record["task_execution"]
+        self.assertTrue(replay["rrt"]["meeting"])
+        self.assertTrue(replay["ordinary"]["solved"])
+        self.assertFalse(replay["candidate"]["solved"])
+        self.assertEqual(replay["candidate"]["steps"], domain.max_steps((3, 100)))
+
+    def test_different_limits_change_both_trees_under_the_same_sampler(self):
+        """Both halves use the candidate's steering limit before the controller runs."""
+        program, domain, case = PolicyProgram(RRT_CONNECT), DiscWorld(), (3, 100)
+        site = next(
+            s for s, i in program.sites.items() if "for turn in range" in i["source"]
+        )
+        state, _ = domain.reset(case)
+        mapping = RrtMapping(
+            site, ("trees[0][0]", "trees[1][0]"), ("trees[0][1]", "trees[1][1]"), "q"
+        )
+        ordinary = (
+            run_episode(program, domain, case, capture=False)
+            .calls[0]
+            .plans_after["path"]
+        )
+        chart = AffineGrid((0, 0), ((1, 0), (0, 1)))
+        trials = []
+        for cap in (0.1, 0.2):
+            candidate = RrtExplanation(
+                replace(TWO_TREES.spec, caps=(cap, cap)), mapping
+            )
+            binding = find_proposal(program, candidate)
+            self.assertIsInstance(binding, ConnectBinding)
+            output = RrtOutput(
+                "path",
+                candidate,
+                binding,
+                (tuple(state["robot"]),),
+                (-1,),
+                chart,
+                (tuple(state["goal"]),),
+                (-1,),
+            )
+            captured = []
+            result = paired_rollout(
+                program,
+                domain,
+                case,
+                (0, site, 0),
+                output,
+                ordinary,
+                state,
+                [],
+                EpisodeGrounding(domain).measure,
+                on_rrt_replay=captured.append,
+            )
+            self.assertEqual(len(captured), 1)
+            tree = captured[0][0]
+            for points in tree.points:
+                self.assertAlmostEqual(math.dist(points[0], points[1]), cap)
+            t, i, u, j = tree.meeting
+            np.testing.assert_allclose(tree.points[t][i], tree.points[u][j])
+            trials.append(result)
+        self.assertEqual(trials[0]["rrt"]["extend_proposals"], 1)
+        np.testing.assert_allclose(trials[0]["replacement"], ordinary)
+        self.assertNotEqual(trials[0]["replacement"], trials[1]["replacement"])
+        self.assertNotEqual(
+            trials[0]["rrt"]["connect_proposals"], trials[1]["rrt"]["connect_proposals"]
+        )
+
+    def test_goal_side_action_runs_toward_its_root_and_root_role_is_frozen(self):
+        """A goal-side witness follows the execution direction back towards its root."""
+        spec = replace(TWO_TREES.spec, caps=(0.1, 0.1))
+        chart = AffineGrid((0, 0), ((1, 0), (0, 1)))
+        domain = DiscWorld()
+        state, _ = domain.reset((0, 0))
+        root = np.asarray(state["robot"])
+        end = root + (0.07, 0)
+        goal = root + (0.14, 0)
+        trial = EpisodeGrounding(domain)
+        trial.capture_input(state)
+        trial.observe(state, None)
+        # Slot 1 holds the physical start. Slot 0 grows backwards from the goal.
+        tree = RrtReplay(spec, [[goal], [root]])
+        tree.add(0, end, 0)
+        tree.add(0, end, 1)
+        model = rrt_model(tree, chart, executed=True, start_tree=1)
+        a, b = model.project(end), model.project(goal)
+        self.assertTrue(model.permits("steer", a, b))
+        self.assertFalse(model.permits("steer", b, a))
+        self.assertFalse(model.permits("steer", a, a))
+        controls = [(0.035, 0)] * 4
+        path = Trajectory(
+            [trial.entry, *(trial.measure(domain.step(c)[0]) for c in controls)],
+            controls,
+        )
+        result = check_environment(
+            model,
+            trial.entry,
+            [path],
+            {"ordinary": {"solved": True}, "candidate": {"solved": True}},
+        )
+        self.assertEqual(result["status"], "supported")
+        self.assertEqual(result["witnesses"][0]["interval"], [2, 4])
+
+        rule = {"kind": "planar-rrt", "origin": chart.origin, "axes": chart.axes}
+        sides = {}
+        pair = {"id": (TWO_TREES, tree)}
+        self.assertEqual(
+            trial.check(rule, pair, start_trees=sides)["id"]["reason"],
+            "rrt_start_tree_unavailable",
+        )
+        trial.check(rule, pair, start_trees=sides, development=True)
+        self.assertEqual(sides, {"id": 1})
+        swapped = RrtReplay(spec, [[root], [goal]])
+        outcome = trial.check(rule, {"id": (TWO_TREES, swapped)}, start_trees=sides)[
+            "id"
+        ]
+        self.assertEqual(
+            (outcome["status"], outcome["reason"]), ("rejected", "root_mismatch")
+        )
+        self.assertEqual(sides, {"id": 1})
+
+    def test_a_blocked_connection_and_a_partial_step_do_not_make_a_meeting(self):
+        """Reaching the active tip requires admission of the whole final step."""
+        spec = replace(TWO_TREES.spec, partial=True)
+        chart = AffineGrid((0, 0), ((1, 0), (0, 1)))
+        e = RrtExplanation(spec, TWO_TREES.mapping)
+        driver = RrtTrial(
+            RrtOutput("path", e, None, ((0, 0),), (-1,), chart, ((2, 0),), (-1,))
+        )
+        env = {"a": [(0, 0)], "b": [(2, 0)], "pa": [-1], "pb": [-1], "q": (1, 0)}
+        i, point, _ = driver.propose(env, 1, "extend", env["a"], env["q"])
+        env["a"].append(point)
+        env["pa"].append(i)
+        j, _, reached = driver.propose(env, 1, "connect", env["b"], point)
+        self.assertTrue(reached)
+        driver.sync(env)  # the policy refused the full step
+        self.assertIsNone(driver.engine.meeting)
+        j, _, _ = driver.propose(env, 1, "connect", env["b"], point)
+        env["b"].append((1.5, 0))
+        env["pb"].append(j)
+        driver.sync(env)
+        self.assertIsNone(driver.engine.meeting)
+        self.assertEqual(driver.engine.shortened, 1)
+        self.assertIsNone(on_tree_path([(0, 0), (1, 0), (2, 0)], driver.engine))
+
+    def test_goal_side_steer_can_cross_the_angle_seam(self):
+        """A short angular edge is admissible across the wrap boundary."""
+        spec = RrtSpec(
+            2, "alternate", (1, 1, 1), (2,), "max", (0.1, 0.1, 0.1), wrap_new=True
+        )
+        parent, child = (1, 1, math.pi - 0.02), (1, 1, -math.pi + 0.02)
+        tree = RrtReplay(spec, [[(0, 0, 0)], [parent]])
+        tree.add(1, np.asarray(child), 0)
+        model = rrt_model(tree, ConfigurationChart(3), executed=True)
+        self.assertTrue(
+            model.permits("steer", model.project(child), model.project(parent))
+        )
+        self.assertFalse(
+            model.permits("steer", model.project(parent), model.project(child))
+        )
+        self.assertEqual(
+            model.project((1, 1, -math.pi)), model.project((1, 1, math.pi))
+        )
 
 
 class DiscWorldPoliciesTest(unittest.TestCase):
@@ -999,6 +1534,54 @@ class DiscWorldPoliciesTest(unittest.TestCase):
             validation["bank_validation"][site], {explanation.identifier: "supported"}
         )
 
+        physical = validation["grounding_validation"][site]
+        self.assertEqual(
+            physical["candidates"][explanation.identifier]["combined"], "supported"
+        )
+        self.assertEqual(part["grounding"]["development"]["check2_supported"], 1)
+        self.assertEqual(
+            part["grounding"]["rrt_outputs"][explanation.identifier], ["path"]
+        )
+        for episode in validation["episodes"]:
+            (run,) = (r for r in episode["runs"] if r["site"] == site)
+            result = run["explanations"][explanation.identifier]["environment"]
+            self.assertEqual(result["status"], "supported", result)
+            self.assertEqual(result["attributed_policy_work"], 0)
+            self.assertEqual(result["root"]["mapped"], result["root"]["expected"])
+            self.assertEqual(result["required_actions"], ["steer"])
+            (witness,) = result["witnesses"]
+            first, last = witness["interval"]
+            self.assertGreater(last, first)
+            a, b = witness["abstract_endpoints"]
+            self.assertGreater(math.dist(a, b), 0)
+            self.assertLessEqual(math.dist(a, b), 0.1 + 1e-9)
+            # Re-execute the certificate from the actual reset, including its prefix.
+            history = next(
+                t
+                for t in episode["environment_trials"]["trajectories"]
+                if t["source"] == witness["trajectory"]
+            )
+            self.assertEqual(history["controls"][first:last], witness["controls"])
+            domain = DiscWorld()
+            state, _ = domain.reset(episode["case"])
+            positions = [state["robot"]]
+            for control in history["controls"][:last]:
+                state, _, _ = domain.step(control)
+                positions.append(state["robot"])
+            np.testing.assert_allclose(
+                [positions[first], positions[last]], [a, b], atol=1e-9, rtol=0
+            )
+            replay = result["task_execution"]
+            self.assertEqual(replay["substitutions"], 1)
+            self.assertTrue(
+                replay["ordinary"]["solved"] and replay["candidate"]["solved"]
+            )
+            self.assertEqual(
+                replay["rrt"]["proposals"],
+                replay["rrt"]["added"] + replay["rrt"]["blocked"],
+            )
+            self.assertGreater(replay["rrt"]["blocked"], 0)
+
     def test_rrt_planned_once_plans_at_reset_only(self):
         """One searching decision per episode, counted in nodes."""
         _, _, validation = self.once
@@ -1019,12 +1602,39 @@ class DiscWorldPoliciesTest(unittest.TestCase):
         (explanation,) = part["explanations"]
         self.assertEqual(explanation.spec.trees, 2)
         self.assertEqual(explanation.spec.turns, "alternate")
+        self.assertEqual(part["grounding"]["start_trees"], {explanation.identifier: 0})
+        self.assertEqual(part["grounding"]["development"]["check2_supported"], 1)
+        self.assertEqual(
+            validation["grounding_validation"][site]["candidates"][
+                explanation.identifier
+            ]["combined"],
+            "supported",
+        )
         runs = [
             r for e in validation["episodes"] for r in e["runs"] if r["site"] == site
         ]
         self.assertTrue(runs)
         self.assertTrue(all(r["status"] == "supported" for r in runs))
         self.assertTrue(all(r["reached_goal"] for r in runs))
+        for run in runs:
+            env = run["explanations"][explanation.identifier]["environment"]
+            self.assertEqual(env["status"], "supported", env)
+            self.assertEqual(env["attributed_policy_work"], 0)
+            self.assertEqual(env["required_actions"], ["steer"])
+            self.assertEqual(len(env["witnesses"]), 1)
+            replay = env["task_execution"]
+            self.assertEqual(replay["substitutions"], 1)
+            self.assertTrue(
+                replay["ordinary"]["solved"] and replay["candidate"]["solved"]
+            )
+            tree = replay["rrt"]
+            self.assertEqual({t for t, _ in tree["meeting"]["nodes"]}, {0, 1})
+            self.assertTrue(all(tree["added_by_tree"]))
+            self.assertEqual(
+                tree["added"] + tree["blocked"],
+                tree["extend_proposals"] + tree["connect_proposals"],
+            )
+        self.assertGreater(tree["blocked"], 0)
 
     def test_rrt_connect_in_swapped_numpy_arrays_is_explained(self):
         """Arrays with counters, variables swapped every pass: the same
@@ -1036,13 +1646,33 @@ class DiscWorldPoliciesTest(unittest.TestCase):
         self.assertEqual(explanation.spec.turns, "alternate")
         self.assertEqual(explanation.spec.caps, (0.1, 0.1))
         self.assertEqual(explanation.mapping.counts, ("na", "nb"))
+        self.assertEqual(
+            validation["grounding_validation"][site]["candidates"][
+                explanation.identifier
+            ]["combined"],
+            "supported",
+        )
         runs = [
             r for e in validation["episodes"] for r in e["runs"] if r["site"] == site
         ]
         self.assertTrue(runs)
         self.assertTrue(all(r["status"] == "supported" for r in runs))
         self.assertTrue(all(r["reached_goal"] for r in runs))
+
         self.assertTrue(validation["summary"]["complete"])
+
+    def test_connect_witnesses_and_replays_add_zero_policy_effort(self):
+        """Compare held-out policy accounting with Check 2 enabled and disabled."""
+        program, _, with_check = self.connect
+        domain = DiscWorld()
+        bank = discover_policy(
+            program, domain, ((1, 0), (3, 1)), ((3, 100), (5, 101)), groundings={}
+        )
+        without_check = validate_policy(program, domain, bank)
+        for a, b in zip(with_check["episodes"], without_check["episodes"], strict=True):
+            self.assertEqual(a["case"], b["case"])
+            self.assertEqual(a["accounting"], b["accounting"])
+            self.assertEqual(a["environment_trials"]["attributed_policy_work"], 0)
 
     def test_a_plan_from_a_tree_is_witnessed_by_moving_a_node(self):
         """In one held-out episode a node on the stored path is moved: the edited
@@ -1081,6 +1711,9 @@ class DiscWorldPoliciesTest(unittest.TestCase):
         self.assertEqual(part["status"], "search")
         (explanation,) = part["explanations"]
         self.assertTrue(explanation.spec.partial)
+        result = validation["grounding_validation"][site]
+        self.assertEqual(result["combined_supported"], 1, result["example"])
+        self.assertGreater(result["example"]["task_execution"]["rrt"]["shortened"], 0)
         self.assertEqual(explanation.spec.caps, (0.1, 0.1))
         runs = [
             r for e in validation["episodes"] for r in e["runs"] if r["site"] == site
@@ -1095,6 +1728,9 @@ class DiscWorldPoliciesTest(unittest.TestCase):
         program, bank, validation = self.pregrown
         site, part, _ = tree_part(program, bank, "for _ in range(3000)")
         self.assertEqual(part["status"], "search")
+        result = validation["grounding_validation"][site]
+        self.assertEqual(result["combined_supported"], 1, result["example"])
+        self.assertEqual(result["example"]["task_execution"]["rrt"]["initial_nodes"], 5)
         _, seeding, audit = tree_part(program, bank, "for dx, dy in")
         self.assertNotEqual(seeding["status"], "search")
         self.assertEqual(audit["random_passes"], 0)

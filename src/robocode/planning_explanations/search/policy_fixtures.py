@@ -376,7 +376,113 @@ GRID_SMOOTHED = GRID_OCTILE.replace(
                 return self._smooth(bad, start, out)""",
 ).replace(_FOLLOW, _FOLLOW + _SMOOTH)
 
+RRT_POLICY_BASE = '''
+import math
+import random
+
+
+class GeneratedApproach:
+    def __init__(self, action_space, observation_space, primitives):
+        self.path = []
+        self.goal = None
+        self.rng = random.Random(0)
+
+    def _free(self, p, obstacles):
+        if not (0.06 <= p[0] <= 2.44 and 0.06 <= p[1] <= 2.44):
+            return False
+        return all(math.dist(p, (ox, oy)) > r + 0.09 for ox, oy, r in obstacles)
+
+    def _edge(self, a, b, obstacles):
+        n = max(1, math.ceil(math.dist(a, b) / 0.02))
+        return all(
+            self._free((a[0] + (b[0] - a[0]) * k / n, a[1] + (b[1] - a[1]) * k / n), obstacles)
+            for k in range(1, n + 1)
+        )
+
+    def _toward(self, nodes, q):
+        """The node nearest q, and a step of at most 0.1 from it toward q."""
+        i = min(range(len(nodes)), key=lambda k: math.dist(nodes[k], q))
+        near = nodes[i]
+        d = math.dist(near, q)
+        s = min(1.0, 0.1 / d) if d > 0 else 1.0
+        return i, (near[0] + (q[0] - near[0]) * s, near[1] + (q[1] - near[1]) * s), s == 1.0
+
+    def get_action(self, state):
+        x, y = state["robot"]
+        while self.path and math.dist(self.path[0], (x, y)) < 0.02:
+            self.path.pop(0)
+        target = self.path[0] if self.path else self.goal
+        return (
+            max(-0.035, min(0.035, target[0] - x)),
+            max(-0.035, min(0.035, target[1] - y)),
+        )
+'''
+
+# An RRT toward the goal (10% of targets are the goal), planned once at reset.
+RRT_ONCE = RRT_POLICY_BASE + """
+    def _rrt(self, start, goal, obstacles):
+        nodes, parent = [start], [-1]
+        for _ in range(3000):
+            q = goal if self.rng.random() < 0.1 else (
+                self.rng.uniform(0, 2.5), self.rng.uniform(0, 2.5))
+            i, new, _ = self._toward(nodes, q)
+            if not self._edge(nodes[i], new, obstacles):
+                continue
+            nodes.append(new)
+            parent.append(i)
+            if math.dist(new, goal) < 0.1 and self._edge(new, goal, obstacles):
+                break
+        path, k = [goal], len(nodes) - 1
+        while k >= 0:
+            path.append(nodes[k])
+            k = parent[k]
+        return path[::-1]
+
+    def reset(self, state, info):
+        self.goal = tuple(state["goal"])
+        self.path = self._rrt(tuple(state["robot"]), self.goal, state["obstacles"])
+"""
+
+# RRT-Connect: trees from the robot and from the goal swap roles every pass.
+RRT_CONNECT = RRT_POLICY_BASE + """
+    def _connect(self, start, goal, obstacles):
+        trees = [([start], [-1]), ([goal], [-1])]
+        for turn in range(2000):
+            a, b = trees[turn % 2], trees[1 - turn % 2]
+            q = (self.rng.uniform(0, 2.5), self.rng.uniform(0, 2.5))
+            i, new, _ = self._toward(a[0], q)
+            if not self._edge(a[0][i], new, obstacles):
+                continue
+            a[0].append(new)
+            a[1].append(i)
+            for _ in range(50):
+                j, step, reached = self._toward(b[0], new)
+                if not self._edge(b[0][j], step, obstacles):
+                    break
+                b[0].append(step)
+                b[1].append(j)
+                if reached:
+                    return self._join(trees)
+        return []
+
+    def _join(self, trees):
+        halves = []
+        for nodes, parent in trees:
+            k, half = len(nodes) - 1, []
+            while k >= 0:
+                half.append(nodes[k])
+                k = parent[k]
+            halves.append(half)
+        return halves[0][::-1] + halves[1][1:]
+
+    def reset(self, state, info):
+        self.goal = tuple(state["goal"])
+        self.path = self._connect(tuple(state["robot"]), self.goal, state["obstacles"])
+"""
+
 POLICY_FIXTURES = {
+    "rrt_connect": RRT_CONNECT,
+    "rrt_once": RRT_ONCE,
     "plan_once": PLAN_ONCE,
     "discarded_search": DISCARDED_SEARCH,
     "replan_every_call": REPLAN_EVERY_CALL,

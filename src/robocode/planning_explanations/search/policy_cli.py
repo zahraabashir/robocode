@@ -12,6 +12,7 @@ from .policy_discovery import (
 )
 from .policy_domains import DEVELOPMENT, VALIDATION, DiscWorld, KinderDomain
 from .policy_fixtures import GROUND_TRUTH, KINDER_POLICY, POLICY_FIXTURES, kinder_source
+from .policy_grounding_adapters import validate_rule
 from .policy_report import (
     at_least,
     finding_text,
@@ -40,9 +41,14 @@ FAILURES = (
 
 
 def policy_sources(args: argparse.Namespace) -> dict[str, tuple[str, str]]:
-    """Name -> (source, domain kind); KinDER for the real and custom policies."""
+    """Resolve a policy together with its environment backend."""
     if args.source:
-        return {args.source.stem: (args.source.read_text(encoding="utf-8"), "kinder")}
+        return {
+            args.source.stem: (
+                args.source.read_text(encoding="utf-8"),
+                args.domain or "kinder",
+            )
+        }
     every = {name: (source, "disc") for name, source in POLICY_FIXTURES.items()}
     every[KINDER_POLICY] = (kinder_source(), "kinder")
     return every if args.fixture == "all" else {args.fixture: every[args.fixture]}
@@ -97,7 +103,12 @@ def run_policy_suite(args: argparse.Namespace) -> int:
                 load_policy_bank(args.frozen)
                 if args.frozen
                 else discover_policy(
-                    program, domain, args.development, args.validation, limits
+                    program,
+                    domain,
+                    args.development,
+                    args.validation,
+                    limits,
+                    groundings=args.grid_grounding,
                 )
             )
             # Persist the bank BEFORE any validation episode is executed.
@@ -109,7 +120,7 @@ def run_policy_suite(args: argparse.Namespace) -> int:
                 program,
                 bank,
                 validation,
-                None if args.source else GROUND_TRUTH[name],
+                None if args.source else GROUND_TRUTH.get(name),
             )
         except FAILURES as exc:
             summary = save_unresolved(directory, name, source, exc)
@@ -222,8 +233,36 @@ def _cases(cases) -> str:
     return ",".join(f"{count}:{seed}" for count, seed in cases)
 
 
+def _read_groundings(filename: str) -> dict[str, dict]:
+    try:
+        rules = json.loads(Path(filename).read_text(encoding="utf-8"))
+        if not isinstance(rules, dict) or not all(
+            isinstance(v, dict) for v in rules.values()
+        ):
+            raise ValueError("Expected a JSON object mapping site IDs to rule objects")
+        for rule in rules.values():
+            validate_rule(rule)
+        return rules
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
 def add_policy_arguments(parser: argparse.ArgumentParser) -> None:
     """Flags used only by the policy suite."""
+    parser.add_argument(
+        "--domain",
+        choices=("disc", "kinder"),
+        help="Simulator for --source (default: kinder).",
+    )
+    parser.add_argument(
+        "--grounding",
+        "--grid-grounding",
+        dest="grid_grounding",
+        type=_read_groundings,
+        metavar="FILE",
+        help="JSON object mapping loop sites to Check 2 interpretation rules. "
+        "Defaults to development proposals. Use {} for Check 1 alone.",
+    )
     parser.add_argument(
         "--env-config",
         type=Path,

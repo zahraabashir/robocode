@@ -41,8 +41,12 @@ def main(argv=None) -> int:
     )
     add_policy_arguments(parser)
     args = parser.parse_args(argv)
+    if args.domain and not args.source:
+        parser.error("--domain selects the simulator for --source")
     if args.frozen and not args.source and args.fixture == "all":
         parser.error("--frozen requires --source or a single --fixture")
+    if args.frozen and args.grid_grounding is not None:
+        parser.error("--frozen already fixes the grounding rules in --grounding")
     args.output_dir.mkdir(parents=True, exist_ok=True)
     return run_policy_suite(args)
 
